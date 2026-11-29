@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="felt" cx="50%" cy="45%" r="70%">
+      <stop offset="0" stop-color="#2f9363"/><stop offset="0.6" stop-color="#1f6b45"/><stop offset="1" stop-color="#14503a"/>
+    </radialGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000" flood-opacity=".35"/></filter>
+  </defs>
+  <rect width="512" height="512" fill="url(#felt)"/>
+  <g filter="url(#sh)" transform="rotate(-14 256 300)">
+    <rect x="104" y="112" width="200" height="280" rx="22" fill="#fff"/>
+    <text x="126" y="172" font-family="Helvetica, Arial, sans-serif" font-weight="800" font-size="56" fill="#c62828">J</text>
+    <text x="180" y="300" font-family="Arial, 'DejaVu Sans', sans-serif" font-size="140" fill="#c62828" text-anchor="middle">&#x2665;&#xFE0E;</text>
+  </g>
+  <g filter="url(#sh)" transform="rotate(12 256 300)">
+    <rect x="208" y="112" width="200" height="280" rx="22" fill="#fff"/>
+    <text x="230" y="172" font-family="Helvetica, Arial, sans-serif" font-weight="800" font-size="56" fill="#1b1b1b">J</text>
+    <text x="308" y="310" font-family="Arial, 'DejaVu Sans', sans-serif" font-size="150" fill="#1b1b1b" text-anchor="middle">&#x2660;&#xFE0E;</text>
+  </g>
+</svg>
