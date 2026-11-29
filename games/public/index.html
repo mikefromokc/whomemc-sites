@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Euchre</title>
+<meta name="description" content="Play euchre against the computer. Your partner and opponents are computer players. Scores are kept on this computer.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♠</text></svg>">
+<style>
+  :root {
+    --felt: #1f6b45; --felt-dark: #17543a; --ink: #1b1b1b; --red: #c62828; --gold: #f2c94c;
+    --cw: min(clamp(64px, 8.2vw, 104px), 9.8vh); --ch: calc(var(--cw) * 1.4);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font: 18px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--felt-dark); color: #fff; }
+  button { font: inherit; cursor: pointer; border: 0; border-radius: 10px; padding: .6em 1.1em; background: #fff; color: var(--ink); font-weight: 600; }
+  button:hover { filter: brightness(.95); }
+  button.primary { background: var(--gold); }
+  button.ghost { background: rgba(255,255,255,.15); color: #fff; }
+  button:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
+
+  header { display: flex; align-items: center; gap: 1rem; padding: .4rem 1rem; background: rgba(0,0,0,.25); flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 1.5rem; letter-spacing: .5px; }
+  .score { display: flex; gap: .6rem; margin-left: auto; }
+  .score div { background: rgba(255,255,255,.12); border-radius: 10px; padding: .25rem .8rem; text-align: center; min-width: 5.5rem; }
+  .score b { display: block; font-size: 1.45rem; line-height: 1.1; }
+  .score small { opacity: .85; font-size: .85rem; }
+  .hdr-btns { display: flex; gap: .5rem; }
+  .hdr-btns button { padding: .45em .9em; font-size: .95rem; }
+
+  main.table { display: grid; grid-template-columns: 1fr minmax(260px, 2.2fr) 1fr; grid-template-rows: auto 1fr auto auto;
+    grid-template-areas: "west north east" "west center east" "prompt prompt prompt" "hand hand hand";
+    gap: .3rem 1rem; padding: .5rem 1rem .6rem; min-height: calc(100vh - 64px);
+    background: radial-gradient(ellipse at center, #2a8558 0%, var(--felt) 55%, var(--felt-dark) 100%); }
+  .seat { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .35rem; position: relative; }
+  .seat.north { grid-area: north; } .seat.west { grid-area: west; } .seat.east { grid-area: east; }
+  .seat.out { opacity: .4; }
+  .name { font-weight: 700; font-size: 1.1rem; display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; justify-content: center; }
+  .chip { font-size: .72rem; font-weight: 700; padding: .1rem .45rem; border-radius: 999px; background: #fff; color: var(--ink); text-transform: uppercase; letter-spacing: .4px; }
+  .chip.maker { background: var(--gold); }
+  .backs { display: flex; }
+  .backs .back { width: calc(var(--cw) * .48); height: calc(var(--ch) * .48); margin-left: calc(var(--cw) * -.28); }
+  .backs .back:first-child { margin-left: 0; }
+  .seat .bubble { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); white-space: nowrap; z-index: 2; }
+  .seat.north .bubble { top: auto; bottom: .2rem; left: calc(50% + var(--cw) * .9); transform: none; }
+  .bubble span { display: inline-block; background: #fff; color: var(--ink); border-radius: 12px; padding: .2rem .7rem; font-weight: 700; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
+
+  .center { grid-area: center; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .6rem; }
+  .info { font-size: 1.05rem; text-align: center; min-height: 1.6rem; }
+  .info .trump { font-weight: 800; background: #fff; color: var(--ink); border-radius: 8px; padding: .1rem .5rem; }
+  .trick { position: relative; width: calc(var(--cw) * 3.3); height: calc(var(--ch) * 2.02); }
+  .trick .slot { position: absolute; transition: transform .2s; }
+  .trick .s0 { left: 50%; bottom: 0; transform: translateX(-50%); }
+  .trick .s2 { left: 50%; top: 0; transform: translateX(-50%); }
+  .trick .s1 { left: 0; top: 50%; transform: translateY(-50%); }
+  .trick .s3 { right: 0; top: 50%; transform: translateY(-50%); }
+  .trick .slot.win .card { box-shadow: 0 0 0 4px var(--gold), 0 4px 10px rgba(0,0,0,.4); }
+  .trick .mid { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; }
+  .tricks { font-size: .95rem; opacity: .95; min-height: 1.3rem; }
+
+  .prompt { grid-area: prompt; text-align: center; display: flex; flex-direction: column; align-items: center; gap: .55rem; min-height: 4.4rem; justify-content: center; }
+  #msg { font-size: 1.2rem; font-weight: 600; max-width: 46rem; }
+  #actions { display: flex; gap: .6rem; flex-wrap: wrap; justify-content: center; align-items: center; }
+  #actions button { font-size: 1.1rem; padding: .7em 1.3em; }
+  #actions label { display: flex; gap: .4rem; align-items: center; font-weight: 600; background: rgba(0,0,0,.2); padding: .5em .8em; border-radius: 10px; cursor: pointer; }
+  #actions input[type=checkbox] { width: 1.3em; height: 1.3em; }
+
+  .handwrap { grid-area: hand; display: flex; flex-direction: column; align-items: center; gap: .3rem; }
+  #hand { display: flex; justify-content: center; gap: .5rem; flex-wrap: nowrap; min-height: var(--ch); }
+
+  .card { width: var(--cw); height: var(--ch); background: #fff; color: var(--ink); border-radius: calc(var(--cw) * .09);
+    box-shadow: 0 3px 8px rgba(0,0,0,.35); position: relative; user-select: none; border: 1px solid #ccc; flex: none; }
+  .card.red { color: var(--red); }
+  .card .corner { position: absolute; left: .32em; top: .2em; font-weight: 800; line-height: 1; text-align: center; font-size: calc(var(--cw) * .25); }
+  .card .corner i { display: block; font-style: normal; font-size: .9em; }
+  .card .corner.br { left: auto; top: auto; right: .32em; bottom: .2em; transform: rotate(180deg); }
+  .card .pip { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); font-size: calc(var(--cw) * .55); }
+  .card .face { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); font-size: calc(var(--cw) * .42); font-weight: 800;
+    border: 2px solid currentColor; border-radius: 6px; padding: .05em .2em; line-height: 1.15; text-align: center; }
+  .card .face i { display: block; font-style: normal; font-size: .7em; }
+  .card.trumpcard::after { content: "TRUMP"; position: absolute; left: 0; right: 0; bottom: -1.4em; text-align: center; font-size: .7rem; font-weight: 800; color: var(--gold); letter-spacing: .5px; }
+  .back { width: var(--cw); height: var(--ch); border-radius: calc(var(--cw) * .09); border: 3px solid #fff; box-shadow: 0 2px 5px rgba(0,0,0,.35);
+    background: repeating-linear-gradient(45deg, #2b4c9b 0 6px, #3b5fb8 6px 12px); flex: none; }
+  #hand .card { transition: transform .12s; }
+  #hand .card.legal { cursor: pointer; }
+  #hand .card.legal:hover, #hand .card.legal:focus-visible { transform: translateY(-14px); outline: none; box-shadow: 0 0 0 4px var(--gold), 0 6px 14px rgba(0,0,0,.4); }
+  #hand.picking .card:not(.legal) { opacity: .5; }
+  .me { display: flex; gap: .5rem; align-items: center; }
+
+  dialog { border: 0; border-radius: 16px; padding: 0; max-width: min(640px, 94vw); width: 100%; color: var(--ink); }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  .dlg { padding: 1.3rem 1.5rem; }
+  .dlg h2 { margin: 0 0 .6rem; }
+  .dlg .btns { display: flex; gap: .6rem; justify-content: flex-end; margin-top: 1.1rem; flex-wrap: wrap; }
+  .dlg .btns button { background: #e9ecef; }
+  .dlg .btns button.primary { background: var(--gold); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: .5rem; margin: .5rem 0 1rem; }
+  .stats div { background: #f3f5f4; border-radius: 10px; padding: .5rem; text-align: center; }
+  .stats b { display: block; font-size: 1.5rem; }
+  table.hist { width: 100%; border-collapse: collapse; font-size: .95rem; }
+  table.hist th, table.hist td { padding: .4rem .3rem; border-bottom: 1px solid #e3e3e3; text-align: left; }
+  .histwrap { max-height: 45vh; overflow: auto; }
+  .won { color: #1b7a3d; font-weight: 700; } .lost { color: var(--red); font-weight: 700; }
+  .setrow { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .55rem 0; border-bottom: 1px solid #eee; }
+  .setrow input[type=text], .setrow select { font: inherit; padding: .3rem .5rem; border-radius: 8px; border: 1px solid #bbb; }
+  .setrow input[type=checkbox] { width: 1.4em; height: 1.4em; }
+  .muted { color: #666; font-size: .9rem; }
+  .rules p { margin: .4rem 0; }
+
+  @media (max-width: 700px) {
+    main.table { grid-template-columns: 1fr 1fr; grid-template-areas: "north north" "west east" "center center" "prompt prompt" "hand hand"; }
+    :root { --cw: min(17vw, 11vh); }
+    header h1 { font-size: 1.2rem; }
+    .hdr-btns { width: 100%; } .hdr-btns button { flex: 1; padding: .45em .3em; font-size: .85rem; }
+    #hand { gap: 2px; }
+    .score div { min-width: 4.2rem; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>♠ Euchre</h1>
+  <div class="score"><div><small>Us</small><b id="scoreUs">0</b></div><div><small>Them</small><b id="scoreThem">0</b></div></div>
+  <div class="hdr-btns">
+    <button class="ghost" id="btnHistory">Score history</button>
+    <button class="ghost" id="btnRules">Rules</button>
+    <button class="ghost" id="btnSettings">Settings</button>
+    <button class="ghost" id="btnNew">New game</button>
+  </div>
+</header>
+
+<main class="table">
+  <div class="seat north" id="seat2"><div class="name"></div><div class="backs"></div><div class="bubble"></div></div>
+  <div class="seat west" id="seat1"><div class="name"></div><div class="backs"></div><div class="bubble"></div></div>
+  <div class="seat east" id="seat3"><div class="name"></div><div class="backs"></div><div class="bubble"></div></div>
+  <div class="center">
+    <div class="info" id="info"></div>
+    <div class="trick" id="trick"></div>
+    <div class="tricks" id="tricks"></div>
+  </div>
+  <div class="prompt"><div id="msg"></div><div id="actions"></div></div>
+  <div class="handwrap">
+    <div id="hand"></div>
+    <div class="me"><span class="name" id="myname"></span><span class="bubble" id="mybubble"></span></div>
+  </div>
+</main>
+
+<dialog id="dlg"><div class="dlg" id="dlgBody"></div></dialog>
+
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
