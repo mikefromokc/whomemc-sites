@@ -8,7 +8,24 @@
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
     del(k) { try { localStorage.removeItem(k); } catch {} },
   };
-  const K = { hist: 'euchre.history.v1', set: 'euchre.settings.v1', cur: 'euchre.current.v1' };
+  const K = { hist: 'euchre.history.v1', set: 'euchre.settings.v1', cur: 'euchre.current.v1', dev: 'euchre.device.v1' };
+  // Online backup of finished games (also lets Michael see how games are going).
+  function deviceId() {
+    let id = store.get(K.dev, '');
+    if (!id) {
+      id = (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+      store.set(K.dev, id);
+    }
+    return id;
+  }
+  function syncScores() {
+    try {
+      fetch('/api/sync', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, keepalive: true,
+        body: JSON.stringify({ device: deviceId(), name: settings.name || '', history: store.get(K.hist, []) }),
+      }).catch(() => {});
+    } catch {}
+  }
   const DEFAULTS = { name: '', stick: true, loners: true, speed: 'normal' };
   let settings = { ...DEFAULTS, ...store.get(K.set, {}) };
   const SPEED = { slow: 1.7, normal: 1, fast: 0.5 };
@@ -332,6 +349,7 @@
     hist.push(rec);
     const saved = store.set(K.hist, hist);
     store.del(K.cur);
+    syncScores();
     const st = summarize(hist);
     say(won ? 'You won!' : 'They won this one.');
     modal(`<h2>${won ? '🎉 You won!' : 'They won this time'}</h2>
@@ -384,7 +402,7 @@
       ${s.streak ? `<p>Right now: <b>${s.streak}</b></p>` : ''}
       ${hist.length ? `<div class="histwrap"><table class="hist"><thead><tr><th>Date</th><th>Result</th><th>Score</th><th>Hands</th></tr></thead><tbody>${rows}</tbody></table></div>`
         : '<p>No finished games yet. Games show up here when one team reaches 10 points.</p>'}
-      <p class="muted">Scores are saved in this web browser on this computer.</p>`;
+      <p class="muted">Scores are saved in this web browser and backed up online.</p>`;
     modal(html, [
       { label: 'Save a backup', value: 'backup' },
       { label: 'Restore a backup', value: 'restore' },
@@ -424,6 +442,7 @@
           for (const g of incoming) if (!seen.has(g.date)) hist.push(g);
           hist.sort((a, b) => a.date.localeCompare(b.date));
           store.set(K.hist, hist);
+          syncScores();
         } catch (e) { alert('That file is not a euchre backup.'); }
         res();
       };
@@ -469,7 +488,7 @@
     const read = () => ({ name: $('setName').value.trim(), stick: $('setStick').checked, loners: $('setLoners').checked, speed: $('setSpeed').value });
     modal(html, [{ label: 'Cancel', value: false }, { label: 'Save', value: true, primary: true }]).then((ok) => {
       const vals = ok && $('setName') ? read() : null;
-      if (vals) { settings = { ...settings, ...vals }; store.set(K.set, settings); renderSeats(); renderInfo(); }
+      if (vals) { settings = { ...settings, ...vals }; store.set(K.set, settings); renderSeats(); renderInfo(); syncScores(); }
     });
   }
 
@@ -503,6 +522,7 @@
   // ---------- start ----------
   async function boot() {
     renderAll();
+    syncScores();
     let auto = false;
     try { auto = sessionStorage.getItem('euchre.autostart') === '1'; sessionStorage.removeItem('euchre.autostart'); } catch {}
     if (auto) return startNew();
@@ -522,7 +542,7 @@
       ${first ? '<div class="setrow"><span>Your name (optional)</span><input type="text" id="firstName" maxlength="20" placeholder="You"></div>' : ''}`,
       [{ label: 'How to play', value: 'rules' }, { label: 'Deal the cards', value: 'go', primary: true }]);
     const nameEl = $('firstName');
-    if (nameEl && nameEl.value.trim()) { settings.name = nameEl.value.trim(); store.set(K.set, settings); }
+    if (nameEl && nameEl.value.trim()) { settings.name = nameEl.value.trim(); store.set(K.set, settings); syncScores(); }
     if (v === 'rules') { await new Promise((r) => { showRules(); $('dlg').addEventListener('close', r, { once: true }); }); }
     startNew();
   }

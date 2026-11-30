@@ -1,6 +1,11 @@
 {
   "name": "euchre",
+  "main": "worker.js",
   "compatibility_date": "2026-11-18",
-  "assets": { "directory": "./public" },
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*", "/scores", "/scores/*"] },
+  // Finished games synced from players' browsers.
+  "kv_namespaces": [{ "binding": "SCORES", "id": "bb8db4fa3fbd4a228d5be597376be779" }],
+  // The /scores page password is the SCORES_PASSWORD secret, set in the Cloudflare dashboard
+  // (Worker > Settings > Variables and Secrets), never in this file.
   "observability": { "enabled": true }
 }
