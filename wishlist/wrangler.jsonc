@@ -1,0 +1,13 @@
+{
+  "name": "wishlist",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-18",
+  "observability": { "enabled": true },
+  // Only reachable on the custom domain, which sits behind Cloudflare Access.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "wishlist.whomemc.com", "custom_domain": true }],
+  "d1_databases": [{ "binding": "DB", "database_name": "wishlist", "database_id": "127a9d95-c9f9-4cef-bd72-3b3bf9b1bcc5" }]
+  // ACCESS_TEAM (e.g. "whomemc") and ACCESS_AUD (the Access application's AUD tag) are set in the
+  // Cloudflare dashboard (Worker > Settings > Variables and Secrets). Deploys use --keep-vars.
+}
