@@ -677,18 +677,25 @@ const MANIFEST = JSON.stringify({ name: 'Wishlist', short_name: 'Wishlist', star
 function page(title, body) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark"><meta name="theme-color" content="#f6f4f1" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#141414" media="(prefers-color-scheme: dark)"><title>${title}</title>
+<script>(function(){var t='system';try{t=localStorage.getItem('theme')||'system'}catch(e){}
+if(t==='light'||t==='dark'){document.documentElement.setAttribute('data-theme',t);
+document.querySelectorAll('meta[name=theme-color]').forEach(function(m){m.setAttribute('content',t==='dark'?'#141414':'#f6f4f1')})}})();</script>
 <link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Wishlist">
 <style>${CSS}</style></head><body>${body}</body></html>`;
 }
 
 const CSS = `
-:root{--bg:#f6f4f1;--card:#fff;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e0db;--acc:#c0392b;--grn:#2e8b57;--amb:#b7791f;--chip:#efece8}
-@media (prefers-color-scheme:dark){:root{--bg:#141414;--card:#1f1f21;--fg:#f2f2f2;--mut:#a1a1a6;--line:#333;--chip:#2a2a2c;--acc:#e0584a;--grn:#4cb782}}
+:root{--bg:#f6f4f1;--card:#fff;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e0db;--acc:#c0392b;--grn:#2e8b57;--amb:#b7791f;--chip:#efece8;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#141414;--card:#1f1f21;--fg:#f2f2f2;--mut:#a1a1a6;--line:#333;--chip:#2a2a2c;--acc:#e0584a;--grn:#4cb782;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#141414;--card:#1f1f21;--fg:#f2f2f2;--mut:#a1a1a6;--line:#333;--chip:#2a2a2c;--acc:#e0584a;--grn:#4cb782;color-scheme:dark}
+:root[data-theme=light]{color-scheme:light}
 *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
 .wrap{max-width:760px;margin:0 auto;padding:12px 14px calc(90px + env(safe-area-inset-bottom))}
 header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
-.hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:19px;font-weight:650;letter-spacing:-.01em;margin:0;flex:1}.logo{border-radius:7px;display:block}.hd .who{color:var(--mut);font-size:14px}
+.hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:19px;font-weight:650;letter-spacing:-.01em;margin:0;flex:1}.logo{border-radius:7px;display:block}
+.iconbtn{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:999px;width:32px;height:32px;padding:0;font-size:16px;line-height:1;cursor:pointer}
+.themes{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.themes button{padding:10px 6px;font-size:14px}.themes button.on{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 14%,transparent);font-weight:600}.hd .who{color:var(--mut);font-size:14px}
 .tabs{max-width:760px;margin:0 auto;display:flex;gap:6px;overflow-x:auto;padding:10px 14px;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}
 .tab{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:999px;padding:7px 14px;font:inherit;font-size:14px;white-space:nowrap;cursor:pointer}
 .tab.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
@@ -728,10 +735,14 @@ h3.dsec{margin:4px 0 0;font-size:13px;color:var(--mut);text-transform:uppercase;
 `;
 
 const APP_HTML = `
-<header><div class="hd"><img class="logo" src="/icon.svg" alt="" width="26" height="26"><h1>Wishlist</h1><span class="who" id="who"></span></div><nav class="tabs" id="tabs"></nav></header>
+<header><div class="hd"><img class="logo" src="/icon.svg" alt="" width="26" height="26"><h1>Wishlist</h1><span class="who" id="who"></span><button class="iconbtn" id="themeBtn" aria-label="Theme" title="Theme"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" style="vertical-align:-3px"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 1.7a6.3 6.3 0 0 1 0 12.6z" fill="currentColor"/></svg></button></div><nav class="tabs" id="tabs"></nav></header>
 <main class="wrap" id="main"><p class="empty">Loading…</p></main>
 <button class="fab pri" id="addBtn" hidden>＋ Add</button>
 <div class="toast" id="toast"></div>
+<dialog id="themeDlg"><div class="det"><h2>Theme</h2><div class="themes" id="themes">
+  <button data-t="system"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" style="vertical-align:-3px"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 1.7a6.3 6.3 0 0 1 0 12.6z" fill="currentColor"/></svg> System</button><button data-t="light">☀︎ Light</button><button data-t="dark">☾ Dark</button></div>
+  <p class="meta">System follows your phone or computer’s light/dark setting. Saved on this device.</p>
+  <div class="foot"><button id="themeClose">Done</button></div></div></dialog>
 <dialog id="det"><div class="det" id="detBody"></div></dialog>
 <dialog id="dlg"><form class="ed" id="form" method="dialog">
   <h2 id="fTitle">Add an item</h2>
@@ -766,6 +777,7 @@ async function boot() {
   const j = await call('/api/me');
   ME = j.me; USERS = j.users;
   $('#who').textContent = ME.name;
+  markTheme();
   $('#addBtn').hidden = false;
   const p = new URLSearchParams(location.search);
   const v = location.hash.slice(1);
@@ -923,6 +935,21 @@ $('#detBody').onclick = async (e) => {
   }
 };
 $('#det').addEventListener('click', (e) => { if (e.target.id === 'det') $('#det').close(); });
+
+function currentTheme() { try { return localStorage.getItem('theme') || 'system'; } catch (e) { return 'system'; } }
+function applyTheme(t) {
+  try { if (t === 'system') localStorage.removeItem('theme'); else localStorage.setItem('theme', t); } catch (e) {}
+  const root = document.documentElement;
+  if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t); else root.removeAttribute('data-theme');
+  const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.querySelectorAll('meta[name=theme-color]').forEach((m) => m.setAttribute('content', dark ? '#141414' : '#f6f4f1'));
+  markTheme();
+}
+function markTheme() { const t = currentTheme(); document.querySelectorAll('#themes button').forEach((b) => b.classList.toggle('on', b.dataset.t === t)); }
+$('#themeBtn').onclick = () => { markTheme(); $('#themeDlg').showModal(); };
+$('#themeClose').onclick = () => $('#themeDlg').close();
+$('#themes').onclick = (e) => { const b = e.target.closest('button[data-t]'); if (b) applyTheme(b.dataset.t); };
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (currentTheme() === 'system') applyTheme('system'); });
 
 let CACHE = {};
 $('#main').onclick = async (e) => {
