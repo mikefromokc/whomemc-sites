@@ -7,7 +7,11 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "wishlist.whomemc.com", "custom_domain": true }],
-  "d1_databases": [{ "binding": "DB", "database_name": "wishlist", "database_id": "127a9d95-c9f9-4cef-bd72-3b3bf9b1bcc5" }]
-  // ACCESS_TEAM (e.g. "whomemc") and ACCESS_AUD (the Access application's AUD tag) are set in the
-  // Cloudflare dashboard (Worker > Settings > Variables and Secrets). Deploys use --keep-vars.
+  "d1_databases": [{ "binding": "DB", "database_name": "wishlist", "database_id": "127a9d95-c9f9-4cef-bd72-3b3bf9b1bcc5" }],
+  // Cloudflare Access: team = the part before .cloudflareaccess.com; AUD = the Wishlist Access app's
+  // Application Audience tag. Neither is a secret.
+  "vars": {
+    "ACCESS_TEAM": "morning-cake-5ab0",
+    "ACCESS_AUD": "c507fec1442bd339ef29c31771c52f404c967b57ad2bf8430003acfab7cf5785"
+  }
 }

@@ -10,7 +10,7 @@ Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.co
   (password = the `SCORES_PASSWORD` secret on the euchre Worker).
 - `wishlist/` – Family wishlist with price tracking (D1 database `wishlist`, binding `DB`). Each person has one list; items are
   either "I'm buying it" (price tracking + target price) or "Gift idea" (family can claim / mark purchased; the owner never sees claims).
-  Private: behind Cloudflare Access. The Worker verifies the Access JWT using the `ACCESS_TEAM` and `ACCESS_AUD` variables and
+  Private: behind Cloudflare Access. The Worker verifies the Access JWT using the `ACCESS_TEAM` and `ACCESS_AUD` vars in `wishlist/wrangler.jsonc` and
   only admits emails in the `users` table (add a person: `INSERT INTO users (email, name) VALUES ('x@y.com', 'Name')`).
   Prices are filled in by a scheduled Claude task that inserts rows into `prices` and updates `items.best_price/best_store/best_url/last_checked`.
   Add from iPhone: open `https://wishlist.whomemc.com/add?url=<link>` (e.g. from a share-sheet Shortcut). Add `&kind=gift` for a gift idea.
