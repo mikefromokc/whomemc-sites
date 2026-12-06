@@ -1,0 +1,546 @@
+// Wishlist — family wish lists with price tracking. One Cloudflare Worker + D1 (binding DB).
+//
+// Who's who: Cloudflare Access sits in front of wishlist.whomemc.com. The Worker verifies the Access
+// JWT (vars ACCESS_TEAM + ACCESS_AUD) and only lets in emails listed in the `users` table.
+// Each person has one list. Every item is either:
+//   kind = 'self' – something I'm buying myself (price tracking, target price)
+//   kind = 'gift' – a gift idea; family can claim it / mark it purchased. The owner never sees claims.
+// Prices are filled in by a scheduled Claude task that writes to the `prices` table and the items.best_* columns.
+//
+// Local dev: `npx wrangler dev` with DEV_EMAIL in .dev.vars signs you in as that person. Never set DEV_EMAIL on the deployed Worker.
+
+const PAGE_TITLE = 'Wishlist';
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname === '/robots.txt') return text('User-agent: *\nDisallow: /\n');
+    if (url.pathname === '/manifest.webmanifest') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
+    if (url.pathname === '/icon.svg') return new Response(ICON_SVG, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' } });
+
+    let me;
+    try { me = await whoAmI(request, env, url); } catch (e) { console.log('auth error', e && e.message); }
+    if (!me) {
+      return html(page('Not signed in', `<main class="wrap"><h1>🎁 Wishlist</h1><p>This family wishlist is private. Sign in with an email that's on the family list.</p></main>`), 403);
+    }
+
+    try {
+      if (url.pathname.startsWith('/api/')) return await api(request, env, url, me);
+      if (url.pathname === '/' || url.pathname === '/add' || url.pathname === '/index.html') return html(page(PAGE_TITLE, APP_HTML));
+      return text('Not found', 404);
+    } catch (e) {
+      console.log('error', e && e.stack);
+      return json({ error: 'Something went wrong' }, 500);
+    }
+  },
+};
+
+// ---------- auth ----------
+async function whoAmI(request, env, url) {
+  let email = '';
+  if (env.DEV_EMAIL) { // only ever set in a local .dev.vars file, never in the dashboard
+    email = env.DEV_EMAIL;
+  } else {
+    if (!env.ACCESS_TEAM || !env.ACCESS_AUD) return null; // not configured yet: refuse everyone
+    const token = request.headers.get('Cf-Access-Jwt-Assertion') || cookie(request, 'CF_Authorization');
+    const claims = token && (await verifyAccessJwt(token, env));
+    if (!claims) return null;
+    email = claims.email || '';
+  }
+  email = String(email).trim().toLowerCase();
+  if (!email) return null;
+  const row = await env.DB.prepare('SELECT email, name FROM users WHERE email = ?').bind(email).first();
+  return row || null;
+}
+
+let certCache = { at: 0, keys: null };
+async function accessKeys(team) {
+  if (certCache.keys && Date.now() - certCache.at < 3600e3) return certCache.keys;
+  const r = await fetch(`https://${team}.cloudflareaccess.com/cdn-cgi/access/certs`);
+  const j = await r.json();
+  certCache = { at: Date.now(), keys: j.keys || [] };
+  return certCache.keys;
+}
+function b64url(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+async function verifyAccessJwt(token, env) {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const header = JSON.parse(new TextDecoder().decode(b64url(parts[0])));
+  const claims = JSON.parse(new TextDecoder().decode(b64url(parts[1])));
+  const jwk = (await accessKeys(env.ACCESS_TEAM)).find((k) => k.kid === header.kid);
+  if (!jwk || header.alg !== 'RS256') return null;
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64url(parts[2]), new TextEncoder().encode(parts[0] + '.' + parts[1]));
+  if (!ok) return null;
+  const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!aud.includes(env.ACCESS_AUD)) return null;
+  if (claims.exp && claims.exp * 1000 < Date.now()) return null;
+  if (claims.iss && claims.iss !== `https://${env.ACCESS_TEAM}.cloudflareaccess.com`) return null;
+  return claims;
+}
+
+// ---------- API ----------
+async function api(request, env, url, me) {
+  const db = env.DB;
+  const m = request.method;
+  const path = url.pathname.replace(/\/+$/, '');
+  if (m !== 'GET') {
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) return json({ error: 'bad origin' }, 403);
+  }
+
+  if (path === '/api/me' && m === 'GET') {
+    const users = (await db.prepare('SELECT email, name FROM users ORDER BY created_at, name').all()).results;
+    return json({ me, users });
+  }
+
+  if (path === '/api/preview' && m === 'POST') {
+    const body = await readJson(request);
+    return json(await previewUrl(body.url));
+  }
+
+  if (path === '/api/items' && m === 'GET') {
+    const owner = (url.searchParams.get('owner') || me.email).toLowerCase();
+    const mine = owner === me.email;
+    // Others only see gift ideas; claims are hidden from the list owner.
+    const rows = (await db.prepare(
+      `SELECT i.*, c.claimer, c.status AS claim_status, u.name AS claimer_name
+         FROM items i LEFT JOIN claims c ON c.item_id = i.id LEFT JOIN users u ON u.email = c.claimer
+        WHERE i.owner = ? ${mine ? '' : "AND i.kind = 'gift'"} AND i.status != 'archived'
+        ORDER BY (i.status = 'bought'), i.priority, i.created_at DESC`).bind(owner).all()).results;
+    const ids = rows.map((r) => r.id);
+    const hist = await historyFor(db, ids);
+    const items = rows.map((r) => {
+      const it = publicItem(r, hist[r.id]);
+      if (!mine && r.claimer) it.claim = { status: r.claim_status, byMe: r.claimer === me.email, name: r.claimer_name };
+      return it;
+    });
+    return json({ owner, mine, items });
+  }
+
+  if (path === '/api/claims' && m === 'GET') {
+    const rows = (await db.prepare(
+      `SELECT i.*, c.status AS claim_status, u.name AS owner_name
+         FROM claims c JOIN items i ON i.id = c.item_id JOIN users u ON u.email = i.owner
+        WHERE c.claimer = ? AND i.status != 'archived' ORDER BY u.name, i.created_at`).bind(me.email).all()).results;
+    const hist = await historyFor(db, rows.map((r) => r.id));
+    return json({ items: rows.map((r) => ({ ...publicItem(r, hist[r.id]), ownerName: r.owner_name, claim: { status: r.claim_status, byMe: true } })) });
+  }
+
+  if (path === '/api/items' && m === 'POST') {
+    const b = await readJson(request);
+    const f = cleanFields(b);
+    if (!f.title && f.url) {
+      const p = await previewUrl(f.url);
+      f.title = p.title; f.image = f.image || p.image; f.store = f.store || p.store;
+      if (f.listed_price == null && p.price != null) f.listed_price = p.price;
+    }
+    if (!f.title) return json({ error: 'Give it a name or a link.' }, 400);
+    const r = await db.prepare(
+      `INSERT INTO items (owner, kind, url, title, image, store, notes, target_price, listed_price, priority)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
+      .bind(me.email, f.kind || 'self', f.url || null, f.title, f.image || null, f.store || null, f.notes || null,
+        f.target_price ?? null, f.listed_price ?? null, f.priority || 2).first();
+    if (f.listed_price != null) {
+      await db.prepare('INSERT INTO prices (item_id, price, store, url, note) VALUES (?, ?, ?, ?, ?)')
+        .bind(r.id, f.listed_price, f.store || null, f.url || null, 'price when added').run();
+    }
+    return json({ ok: true, id: r.id });
+  }
+
+  const im = path.match(/^\/api\/items\/(\d+)(\/claim)?$/);
+  if (im) {
+    const id = Number(im[1]);
+    const item = await db.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
+    if (!item || item.status === 'archived') return json({ error: 'Not found' }, 404);
+    const mine = item.owner === me.email;
+
+    if (im[2]) { // claim
+      if (m !== 'POST') return json({ error: 'method not allowed' }, 405);
+      if (mine || item.kind !== 'gift') return json({ error: 'You can only claim gift ideas on someone else\'s list.' }, 400);
+      const b = await readJson(request);
+      const existing = await db.prepare('SELECT * FROM claims WHERE item_id = ?').bind(id).first();
+      if (existing && existing.claimer !== me.email) return json({ error: 'Someone else already claimed this.' }, 409);
+      if (b.status === 'none') await db.prepare('DELETE FROM claims WHERE item_id = ?').bind(id).run();
+      else if (b.status === 'claimed' || b.status === 'purchased') {
+        await db.prepare(`INSERT INTO claims (item_id, claimer, status) VALUES (?, ?, ?)
+          ON CONFLICT(item_id) DO UPDATE SET status = excluded.status`).bind(id, me.email, b.status).run();
+      } else return json({ error: 'bad status' }, 400);
+      return json({ ok: true });
+    }
+
+    if (!mine) return json({ error: 'Only the list owner can change this.' }, 403);
+    if (m === 'PATCH') {
+      const f = cleanFields(await readJson(request));
+      const sets = [], vals = [];
+      for (const k of ['kind', 'url', 'title', 'image', 'store', 'notes', 'target_price', 'listed_price', 'priority', 'status']) {
+        if (k in f) { sets.push(`${k} = ?`); vals.push(f[k] === '' ? null : f[k]); }
+      }
+      if (!sets.length) return json({ ok: true });
+      sets.push("updated_at = datetime('now')");
+      await db.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, id).run();
+      return json({ ok: true });
+    }
+    if (m === 'DELETE') {
+      await db.batch([
+        db.prepare('DELETE FROM prices WHERE item_id = ?').bind(id),
+        db.prepare('DELETE FROM claims WHERE item_id = ?').bind(id),
+        db.prepare('DELETE FROM items WHERE id = ?').bind(id),
+      ]);
+      return json({ ok: true });
+    }
+  }
+  return json({ error: 'Not found' }, 404);
+}
+
+async function historyFor(db, ids) {
+  const out = {};
+  if (!ids.length) return out;
+  const q = `SELECT item_id, price, store, url, checked_at FROM prices WHERE item_id IN (${ids.map(() => '?').join(',')}) ORDER BY checked_at`;
+  for (const r of (await db.prepare(q).bind(...ids).all()).results) (out[r.item_id] ||= []).push(r);
+  return out;
+}
+
+function publicItem(r, hist) {
+  return {
+    id: r.id, owner: r.owner, kind: r.kind, url: r.url, title: r.title, image: r.image, store: r.store, notes: r.notes,
+    target: r.target_price, listed: r.listed_price, priority: r.priority, status: r.status,
+    best: r.best_price, bestStore: r.best_store, bestUrl: r.best_url, checked: r.last_checked, created: r.created_at,
+    history: (hist || []).slice(-30).map((h) => ({ p: h.price, s: h.store, u: h.url, t: h.checked_at })),
+  };
+}
+
+function cleanFields(b) {
+  const f = {};
+  const s = (v, n) => String(v ?? '').trim().slice(0, n);
+  const money = (v) => { if (v === '' || v == null) return null; const n = Number(String(v).replace(/[^0-9.]/g, '')); return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null; };
+  if ('kind' in b) f.kind = b.kind === 'gift' ? 'gift' : 'self';
+  if ('url' in b) { const u = s(b.url, 2000); f.url = /^https?:\/\//i.test(u) ? u : ''; if (f.url && !('store' in b)) f.store = storeName(f.url); }
+  if ('title' in b) f.title = s(b.title, 300);
+  if ('image' in b) { const u = s(b.image, 2000); f.image = /^https:\/\//i.test(u) ? u : ''; }
+  if ('store' in b) f.store = s(b.store, 80);
+  if ('notes' in b) f.notes = s(b.notes, 1000);
+  if ('target' in b) f.target_price = money(b.target);
+  if ('listed' in b) f.listed_price = money(b.listed);
+  if ('priority' in b) f.priority = Math.min(3, Math.max(1, Number(b.priority) || 2));
+  if ('status' in b) f.status = ['active', 'bought'].includes(b.status) ? b.status : 'active';
+  return f;
+}
+
+// ---------- link preview (title, image, price) ----------
+const STORES = { 'amazon.': 'Amazon', 'walmart.': 'Walmart', 'target.': 'Target', 'bestbuy.': 'Best Buy', 'apple.': 'Apple', 'costco.': 'Costco',
+  'homedepot.': 'Home Depot', 'lowes.': "Lowe's", 'ebay.': 'eBay', 'etsy.': 'Etsy', 'kohls.': "Kohl's", 'academy.': 'Academy', 'rei.': 'REI',
+  'bhphotovideo.': 'B&H', 'newegg.': 'Newegg', 'hobbylobby.': 'Hobby Lobby', 'samsclub.': "Sam's Club", 'dickssportinggoods.': "Dick's", 'nike.': 'Nike' };
+function storeName(u) {
+  try {
+    const h = new URL(u).hostname.replace(/^www\./, '');
+    for (const k in STORES) if (h.includes(k)) return STORES[k];
+    const base = h.split('.').slice(-2, -1)[0] || h;
+    return base.charAt(0).toUpperCase() + base.slice(1);
+  } catch (_) { return ''; }
+}
+function titleFromUrl(u) {
+  try {
+    const p = new URL(u).pathname.split('/').filter(Boolean);
+    const dp = p.findIndex((x) => x === 'dp' || x === 'gp' || x === 'ip' || x === 'p' || x === 'site');
+    const cand = (dp > 0 ? p[dp - 1] : p.sort((a, b) => b.length - a.length)[0]) || '';
+    if (!/[a-z].*-.*[a-z]/i.test(cand)) return '';
+    return decodeURIComponent(cand).replace(/[-_]+/g, ' ').replace(/\.\w+$/, '').trim().slice(0, 200);
+  } catch (_) { return ''; }
+}
+function decodeEntities(s) {
+  return String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&#x27;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/\s+/g, ' ').trim();
+}
+async function previewUrl(raw) {
+  const u = String(raw || '').trim();
+  if (!/^https?:\/\//i.test(u)) return { error: 'Not a link' };
+  const out = { url: u, store: storeName(u), title: '', image: '', price: null };
+  try {
+    const ctl = AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined;
+    const r = await fetch(u, { headers: { 'user-agent': UA, accept: 'text/html,*/*', 'accept-language': 'en-US,en;q=0.9' }, redirect: 'follow', signal: ctl });
+    out.url = r.url || u;
+    out.store = storeName(out.url);
+    const h = (await r.text()).slice(0, 800000);
+    const meta = (name) => {
+      const re = new RegExp(`<meta[^>]+(?:property|name|itemprop)=["']${name}["'][^>]*>`, 'i');
+      const tag = h.match(re);
+      const c = tag && tag[0].match(/content=["']([^"']*)["']/i);
+      return c ? decodeEntities(c[1]) : '';
+    };
+    let title = meta('og:title') || meta('twitter:title');
+    if (!title) { const t = h.match(/id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) || h.match(/<title[^>]*>([\s\S]*?)<\/title>/i); title = t ? decodeEntities(t[1]) : ''; }
+    if (/robot|captcha|access denied|page not found|sorry/i.test(title) || /^[\w.\s'-]{0,20}\.(com|net)$/i.test(title) || title.toLowerCase() === out.store.toLowerCase()) title = '';
+    out.title = title.replace(/^Amazon\.com\s*:\s*/i, '').replace(/\s*[:|–-]\s*(Amazon\.com|Walmart\.com|Target|Best Buy).*$/i, '').slice(0, 300);
+    const img = meta('og:image') || meta('twitter:image') || ((h.match(/"hiRes":"(https:[^"]+)"/) || [])[1] || '') || ((h.match(/id=["']landingImage["'][^>]+src=["'](https:[^"']+)/i) || [])[1] || '');
+    out.image = /^https:/.test(img) ? img : '';
+    let price = meta('product:price:amount') || meta('og:price:amount') || meta('price');
+    if (!price) {
+      for (const block of h.match(/<script[^>]+application\/ld\+json[^>]*>[\s\S]*?<\/script>/gi) || []) {
+        const mm = block.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/);
+        if (mm) { price = mm[1]; break; }
+      }
+    }
+    if (!price) { const a = h.match(/class=["']a-offscreen["']>\$([0-9,]+\.[0-9]{2})</); if (a) price = a[1].replace(/,/g, ''); }
+    const n = Number(price);
+    if (Number.isFinite(n) && n > 0 && n < 100000) out.price = Math.round(n * 100) / 100;
+  } catch (e) { out.fetchError = true; }
+  if (!out.title) out.title = titleFromUrl(out.url) || titleFromUrl(u);
+  return out;
+}
+
+// ---------- helpers ----------
+function cookie(request, name) {
+  const m = (request.headers.get('cookie') || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
+  return m ? m[1] : '';
+}
+async function readJson(request) {
+  const t = await request.text();
+  if (t.length > 20000) throw new Error('too large');
+  try { return JSON.parse(t || '{}'); } catch (_) { return {}; }
+}
+const SEC = { 'X-Robots-Tag': 'noindex, nofollow', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' };
+const json = (o, s) => new Response(JSON.stringify(o), { status: s || 200, headers: { 'content-type': 'application/json', ...SEC } });
+const html = (b, s) => new Response(b, { status: s || 200, headers: { 'content-type': 'text/html; charset=utf-8', ...SEC } });
+const text = (b, s) => new Response(b, { status: s || 200, headers: { 'content-type': 'text/plain; charset=utf-8', ...SEC } });
+
+const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#c0392b"/><rect x="12" y="26" width="40" height="28" rx="3" fill="#fff"/><rect x="9" y="18" width="46" height="10" rx="3" fill="#fff"/><rect x="29" y="18" width="6" height="36" fill="#2e8b57"/><path d="M32 18c-6-9-15-6-12 0zM32 18c6-9 15-6 12 0z" fill="#2e8b57"/></svg>`;
+const MANIFEST = JSON.stringify({ name: 'Wishlist', short_name: 'Wishlist', start_url: '/', display: 'standalone', background_color: '#ffffff', theme_color: '#c0392b', icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }] });
+
+function page(title, body) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#c0392b"><title>${title}</title>
+<link rel="icon" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.svg"><link rel="manifest" href="/manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Wishlist">
+<style>${CSS}</style></head><body>${body}</body></html>`;
+}
+
+const CSS = `
+:root{--bg:#f6f4f1;--card:#fff;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e0db;--acc:#c0392b;--grn:#2e8b57;--amb:#b7791f;--chip:#efece8}
+@media (prefers-color-scheme:dark){:root{--bg:#141414;--card:#1f1f21;--fg:#f2f2f2;--mut:#a1a1a6;--line:#333;--chip:#2a2a2c;--acc:#e0584a;--grn:#4cb782}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
+.wrap{max-width:760px;margin:0 auto;padding:12px 14px calc(90px + env(safe-area-inset-bottom))}
+header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
+.hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:20px;margin:0;flex:1}.hd .who{color:var(--mut);font-size:14px}
+.tabs{max-width:760px;margin:0 auto;display:flex;gap:6px;overflow-x:auto;padding:10px 14px;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}
+.tab{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:999px;padding:7px 14px;font:inherit;font-size:14px;white-space:nowrap;cursor:pointer}
+.tab.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.bar{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}.seg{font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin:10px 0;display:flex;gap:12px}
+.card.bought{opacity:.55}.thumb{width:84px;height:84px;flex:none;border-radius:10px;background:var(--chip) center/contain no-repeat;display:flex;align-items:center;justify-content:center;font-size:30px}
+.body{flex:1;min-width:0}.t{font-weight:600;margin:0 0 2px;overflow-wrap:anywhere}.t a{color:inherit;text-decoration:none}
+.meta{color:var(--mut);font-size:13px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.chip{background:var(--chip);border-radius:6px;padding:1px 7px;font-size:12px;color:var(--fg)}.chip.gift{background:color-mix(in srgb,var(--acc) 18%,transparent)}.chip.self{background:color-mix(in srgb,var(--grn) 18%,transparent)}
+.price{margin-top:6px;font-size:14px}.price b{font-size:17px}.deal{color:var(--grn);font-weight:600}.warn{color:var(--amb)}
+.notes{font-size:14px;margin-top:4px;white-space:pre-wrap}
+.acts{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+button,.btn{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:9px;padding:6px 11px;cursor:pointer;text-decoration:none}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}button.ok{background:var(--grn);border-color:var(--grn);color:#fff}button:disabled{opacity:.5}
+.claimed{font-size:14px;margin-top:8px;color:var(--mut)}.claimed.me{color:var(--grn);font-weight:600}
+.fab{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom));border-radius:999px;padding:14px 20px;font-size:16px;font-weight:600;box-shadow:0 6px 20px rgba(0,0,0,.25);z-index:6}
+.empty{color:var(--mut);text-align:center;padding:40px 10px}
+dialog{border:none;border-radius:16px;padding:0;width:min(560px,94vw);background:var(--card);color:var(--fg)}dialog::backdrop{background:rgba(0,0,0,.45)}
+form.ed{padding:16px;display:grid;gap:10px}form.ed h2{margin:0;font-size:18px}
+label{font-size:13px;color:var(--mut);display:grid;gap:4px}input,textarea,select{font:inherit;font-size:16px;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg);width:100%}
+textarea{min-height:64px;resize:vertical}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.kind{display:grid;grid-template-columns:1fr 1fr;gap:6px}.kind input{display:none}.kind span{display:block;text-align:center;border:1px solid var(--line);border-radius:9px;padding:9px;cursor:pointer;color:var(--fg);font-size:14px}
+.kind input:checked+span{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 14%,transparent);font-weight:600}
+.pv{display:flex;gap:10px;align-items:center;font-size:13px;color:var(--mut)}.pv img{width:48px;height:48px;object-fit:contain;border-radius:8px;background:var(--chip)}
+.foot{display:flex;gap:8px;justify-content:flex-end}
+.spark{display:block;margin-top:4px}details.hist{font-size:13px;color:var(--mut);margin-top:4px}details.hist summary{cursor:pointer}
+h3.sec{font-size:14px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em;margin:22px 0 4px}
+.toast{position:fixed;left:50%;bottom:calc(90px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:999px;font-size:14px;z-index:20;opacity:0;transition:opacity .2s}.toast.on{opacity:1}
+`;
+
+const APP_HTML = `
+<header><div class="hd"><h1>🎁 Wishlist</h1><span class="who" id="who"></span></div><nav class="tabs" id="tabs"></nav></header>
+<main class="wrap" id="main"><p class="empty">Loading…</p></main>
+<button class="fab pri" id="addBtn" hidden>＋ Add</button>
+<div class="toast" id="toast"></div>
+<dialog id="dlg"><form class="ed" id="form" method="dialog">
+  <h2 id="fTitle">Add an item</h2>
+  <label>Link<input name="url" type="url" inputmode="url" placeholder="Paste a product link" autocomplete="off"></label>
+  <div class="pv" id="pv" hidden></div>
+  <label>Name<input name="title" placeholder="Fills in from the link"></label>
+  <div class="kind"><label><input type="radio" name="kind" value="self" checked><span>🛒 I'm buying it</span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea</span></label></div>
+  <div class="row"><label>Price now<input name="listed" inputmode="decimal" placeholder="$"></label><label>Alert me under<input name="target" inputmode="decimal" placeholder="$ (optional)"></label></div>
+  <div class="row"><label>Priority<select name="priority"><option value="1">★★★ Really want</option><option value="2" selected>★★ Want</option><option value="3">★ Nice to have</option></select></label><label>Store<input name="store" placeholder="Auto"></label></div>
+  <label>Notes (size, color, model…)<textarea name="notes"></textarea></label>
+  <input type="hidden" name="image">
+  <div class="foot"><button type="button" id="fCancel">Cancel</button><button class="pri" id="fSave" value="save">Save</button></div>
+</form></dialog>
+<script>${''}
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (n) => n == null ? '' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 });
+const ago = (t) => { if (!t) return ''; const d = (Date.now() - new Date(t.replace(' ', 'T') + 'Z')) / 864e5; return d < 1 ? 'today' : d < 2 ? 'yesterday' : Math.round(d) + ' days ago'; };
+let ME = null, USERS = [], VIEW = 'mine', EDIT = null, FILTER = 'all';
+
+async function call(path, opts) {
+  const r = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts, body: opts && opts.body ? JSON.stringify(opts.body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Request failed');
+  return j;
+}
+function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), 2200); }
+
+async function boot() {
+  const j = await call('/api/me');
+  ME = j.me; USERS = j.users;
+  $('#who').textContent = ME.name;
+  $('#addBtn').hidden = false;
+  const p = new URLSearchParams(location.search);
+  const v = location.hash.slice(1);
+  if (v) VIEW = v;
+  tabs(); await show();
+  if (location.pathname === '/add' || p.get('url')) {
+    const shared = p.get('url') || (p.get('text') || '').match(/https?:\\/\\/\\S+/)?.[0] || '';
+    history.replaceState(null, '', '/');
+    openForm(null, { url: shared, kind: p.get('kind') === 'gift' ? 'gift' : 'self' });
+  }
+}
+function tabs() {
+  const t = [['mine', 'My list']].concat(USERS.filter((u) => u.email !== ME.email).map((u) => [u.email, u.name])).concat([['claims', '🎁 My gift shopping']]);
+  $('#tabs').innerHTML = t.map(([k, n]) => '<button class="tab' + (k === VIEW ? ' on' : '') + '" data-v="' + esc(k) + '">' + esc(n) + '</button>').join('');
+}
+$('#tabs').onclick = (e) => { const b = e.target.closest('.tab'); if (!b) return; VIEW = b.dataset.v; history.replaceState(null, '', VIEW === 'mine' ? '/' : '#' + VIEW); tabs(); show(); };
+
+async function show() {
+  const main = $('#main');
+  try {
+    if (VIEW === 'claims') {
+      const j = await call('/api/claims');
+      main.innerHTML = '<p class="meta" style="margin-top:12px">Gifts you\\'ve claimed for others. They can\\'t see this.</p>' +
+        (j.items.length ? groupBy(j.items, 'ownerName').map(([n, items]) => '<h3 class="sec">For ' + esc(n) + '</h3>' + items.map(card).join('')).join('')
+          : '<p class="empty">Nothing claimed yet. Open someone\\'s list and tap “I\\'ll get this.”</p>');
+      return;
+    }
+    const owner = VIEW === 'mine' ? ME.email : VIEW;
+    const j = await call('/api/items?owner=' + encodeURIComponent(owner));
+    const name = (USERS.find((u) => u.email === owner) || {}).name || '';
+    let items = j.items;
+    let head = '';
+    if (j.mine) {
+      head = '<div class="bar">' + [['all', 'All'], ['self', '🛒 Buying'], ['gift', '🎁 Gift ideas']].map(([k, n]) => '<button class="seg tab' + (FILTER === k ? ' on' : '') + '" data-f="' + k + '">' + n + '</button>').join('') + '</div>';
+      if (FILTER !== 'all') items = items.filter((i) => i.kind === FILTER);
+    } else {
+      head = '<p class="meta" style="margin-top:12px">' + esc(name) + '\\'s gift ideas. Claim one so nobody doubles up. ' + esc(name) + ' won\\'t see who claimed what.</p>';
+    }
+    const active = items.filter((i) => i.status !== 'bought'), bought = items.filter((i) => i.status === 'bought');
+    main.innerHTML = head + (active.length ? active.map(card).join('') : '<p class="empty">' + (j.mine ? 'Your list is empty. Tap ＋ Add and paste a link.' : 'No gift ideas here yet.') + '</p>') +
+      (bought.length ? '<h3 class="sec">Bought</h3>' + bought.map(card).join('') : '');
+  } catch (e) { main.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
+}
+function groupBy(a, k) { const m = new Map(); for (const x of a) { if (!m.has(x[k])) m.set(x[k], []); m.get(x[k]).push(x); } return [...m]; }
+
+function spark(h) {
+  const pts = h.filter((x) => x.p > 0); if (pts.length < 2) return '';
+  const w = 140, ht = 28, ps = pts.map((x) => x.p), lo = Math.min(...ps), hi = Math.max(...ps), r = hi - lo || 1;
+  const d = pts.map((x, i) => (i ? 'L' : 'M') + (i * w / (pts.length - 1)).toFixed(1) + ' ' + (ht - 3 - (x.p - lo) / r * (ht - 6)).toFixed(1)).join(' ');
+  return '<svg class="spark" width="' + w + '" height="' + ht + '" viewBox="0 0 ' + w + ' ' + ht + '"><path d="' + d + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
+}
+
+function card(i) {
+  const mine = i.owner === ME.email;
+  const stars = '★'.repeat(4 - (i.priority || 2));
+  const now = i.best ?? i.listed;
+  let price = '';
+  if (now != null) {
+    const lowest = i.history.length ? Math.min(...i.history.map((h) => h.p)) : now;
+    price = '<div class="price">' + (i.best != null ? 'Best found <b>' + money(i.best) + '</b>' + (i.bestStore ? ' at ' + (i.bestUrl ? '<a href="' + esc(i.bestUrl) + '" target="_blank" rel="noopener">' + esc(i.bestStore) + '</a>' : esc(i.bestStore)) : '') : 'Listed <b>' + money(i.listed) + '</b>');
+    if (i.target != null && now <= i.target) price += ' <span class="deal">· under your ' + money(i.target) + ' target!</span>';
+    else if (i.target != null) price += ' <span class="meta">· target ' + money(i.target) + '</span>';
+    if (i.history.length > 1 && now <= lowest) price += ' <span class="deal">· lowest yet</span>';
+    price += '</div>';
+    if (i.checked) price += '<div class="meta">Checked ' + ago(i.checked) + '</div>';
+  } else if (i.target != null) price = '<div class="price meta">Target ' + money(i.target) + ' · price not checked yet</div>';
+  const hist = i.history.length > 1 ? '<details class="hist"><summary>Price history (' + i.history.length + ')</summary>' + spark(i.history) +
+    i.history.slice().reverse().slice(0, 10).map((h) => '<div>' + money(h.p) + (h.s ? ' · ' + esc(h.s) : '') + ' · ' + ago(h.t) + '</div>').join('') + '</details>' : '';
+  let acts = '';
+  if (mine) {
+    acts = '<div class="acts"><button data-a="edit" data-id="' + i.id + '">Edit</button>' +
+      (i.status === 'bought' ? '<button data-a="unbuy" data-id="' + i.id + '">Move back</button>' : '<button data-a="bought" data-id="' + i.id + '">' + (i.kind === 'gift' ? 'Got it' : 'Bought it') + '</button>') +
+      '<button data-a="del" data-id="' + i.id + '">Delete</button></div>';
+  } else if (i.kind === 'gift') {
+    const c = i.claim;
+    if (!c) acts = '<div class="acts"><button class="pri" data-a="claim" data-id="' + i.id + '">I\\'ll get this</button></div>';
+    else if (c.byMe) acts = '<div class="claimed me">' + (c.status === 'purchased' ? '✓ You bought this' : '✓ You claimed this') + '</div><div class="acts">' +
+      (c.status === 'purchased' ? '' : '<button class="ok" data-a="purchased" data-id="' + i.id + '">Mark purchased</button>') + '<button data-a="unclaim" data-id="' + i.id + '">Unclaim</button></div>';
+    else acts = '<div class="claimed">' + (c.status === 'purchased' ? 'Already bought by ' : 'Claimed by ') + esc(c.name || 'someone') + '</div>';
+  }
+  const img = i.image ? ' style="background-image:url(&quot;' + esc(i.image) + '&quot;)"' : '';
+  const title = i.url ? '<a href="' + esc(i.url) + '" target="_blank" rel="noopener">' + esc(i.title) + '</a>' : esc(i.title);
+  return '<article class="card' + (i.status === 'bought' ? ' bought' : '') + '"><div class="thumb"' + img + '>' + (i.image ? '' : (i.kind === 'gift' ? '🎁' : '🛒')) + '</div><div class="body">' +
+    '<p class="t">' + title + '</p><div class="meta">' + (mine ? '<span class="chip ' + i.kind + '">' + (i.kind === 'gift' ? '🎁 Gift idea' : '🛒 Buying') + '</span>' : '') +
+    '<span title="priority">' + stars + '</span>' + (i.store ? '<span>' + esc(i.store) + '</span>' : '') + (i.ownerName ? '<span>for ' + esc(i.ownerName) + '</span>' : '') + '</div>' +
+    price + hist + (i.notes ? '<div class="notes">' + esc(i.notes) + '</div>' : '') + acts + '</div></article>';
+}
+
+let CACHE = {};
+$('#main').onclick = async (e) => {
+  const f = e.target.closest('[data-f]'); if (f) { FILTER = f.dataset.f; return show(); }
+  const b = e.target.closest('button[data-a]'); if (!b) return;
+  const id = b.dataset.id, a = b.dataset.a;
+  b.disabled = true;
+  try {
+    if (a === 'edit') { const j = await call('/api/items?owner=' + encodeURIComponent(ME.email)); openForm(j.items.find((x) => String(x.id) === id)); b.disabled = false; return; }
+    if (a === 'del') { if (!confirm('Delete this item?')) { b.disabled = false; return; } await call('/api/items/' + id, { method: 'DELETE' }); toast('Deleted'); }
+    if (a === 'bought') { await call('/api/items/' + id, { method: 'PATCH', body: { status: 'bought' } }); toast('Marked bought'); }
+    if (a === 'unbuy') await call('/api/items/' + id, { method: 'PATCH', body: { status: 'active' } });
+    if (a === 'claim') { await call('/api/items/' + id + '/claim', { method: 'POST', body: { status: 'claimed' } }); toast('Claimed. It\\'s on your gift shopping list.'); }
+    if (a === 'purchased') { await call('/api/items/' + id + '/claim', { method: 'POST', body: { status: 'purchased' } }); toast('Marked purchased'); }
+    if (a === 'unclaim') await call('/api/items/' + id + '/claim', { method: 'POST', body: { status: 'none' } });
+  } catch (err) { toast(err.message); }
+  show();
+};
+
+const form = $('#form'), dlg = $('#dlg');
+function openForm(item, preset) {
+  EDIT = item || null;
+  form.reset(); $('#pv').hidden = true;
+  $('#fTitle').textContent = item ? 'Edit item' : 'Add an item';
+  const v = item ? { url: item.url, title: item.title, kind: item.kind, listed: item.listed, target: item.target, priority: item.priority, store: item.store, notes: item.notes, image: item.image } : (preset || {});
+  for (const [k, val] of Object.entries(v)) { if (k === 'kind') form.kind.value = val || 'self'; else if (form[k] && val != null) form[k].value = val; }
+  if (!item && VIEW === 'mine' && FILTER === 'gift' && !(preset && preset.kind)) form.kind.value = 'gift';
+  dlg.showModal();
+  if (!item && v.url) preview(); else if (!item) setTimeout(() => form.url.focus(), 50);
+}
+$('#addBtn').onclick = () => openForm(null);
+$('#fCancel').onclick = () => dlg.close();
+let pvTimer, pvFor = '';
+form.url.addEventListener('input', () => { clearTimeout(pvTimer); pvTimer = setTimeout(preview, 500); });
+async function preview() {
+  const u = form.url.value.trim();
+  if (!/^https?:\\/\\//.test(u) || u === pvFor) return;
+  pvFor = u;
+  const pv = $('#pv'); pv.hidden = false; pv.textContent = 'Looking up the link…';
+  try {
+    const p = await call('/api/preview', { method: 'POST', body: { url: u } });
+    if (u !== form.url.value.trim()) return;
+    if (p.title && !form.title.value) form.title.value = p.title;
+    if (p.price != null && !form.listed.value) form.listed.value = p.price;
+    if (p.store && !form.store.value) form.store.value = p.store;
+    form.image.value = p.image || '';
+    pv.innerHTML = (p.image ? '<img src="' + esc(p.image) + '" alt="">' : '') + '<span>' + (p.title ? 'Found it' + (p.price != null ? ' · ' + money(p.price) : '') + '. Check the name and price.' : 'Couldn\\'t read that page. Type a name and price and the price check will fill in the rest.') + '</span>';
+  } catch (e) { pv.textContent = 'Couldn\\'t look that up. Fill in the name yourself.'; }
+}
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fd = Object.fromEntries(new FormData(form));
+  const btn = $('#fSave'); btn.disabled = true;
+  try {
+    if (EDIT) await call('/api/items/' + EDIT.id, { method: 'PATCH', body: fd });
+    else await call('/api/items', { method: 'POST', body: fd });
+    dlg.close(); toast(EDIT ? 'Saved' : 'Added');
+    if (!EDIT && VIEW !== 'mine') { VIEW = 'mine'; history.replaceState(null, '', '/'); tabs(); }
+    show();
+  } catch (err) { toast(err.message); }
+  btn.disabled = false;
+});
+boot().catch((e) => { $('#main').innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; });
+</script>`;
