@@ -172,10 +172,10 @@ async function api(request, env, url, me) {
     }
     if (!f.title) return json({ error: 'Give it a name or a link.' }, 400);
     const r = await db.prepare(
-      `INSERT INTO items (owner, kind, url, title, image, store, notes, target_price, listed_price, priority)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
+      `INSERT INTO items (owner, kind, url, title, image, store, notes, target_price, listed_price, priority, auto_title)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
       .bind(me.email, f.kind || 'self', f.url || null, f.title, f.image || null, f.store || null, f.notes || null,
-        f.target_price ?? null, f.listed_price ?? null, f.priority || 2).first();
+        f.target_price ?? null, f.listed_price ?? null, f.priority || 2, autoTitle(b, f)).first();
     if (f.listed_price != null) {
       await db.prepare('INSERT INTO prices (item_id, price, store, url, note) VALUES (?, ?, ?, ?, ?)')
         .bind(r.id, f.listed_price, f.store || null, f.url || null, 'price when added').run();
@@ -230,7 +230,8 @@ async function api(request, env, url, me) {
 
     if (m === 'PATCH') {
       if (!mine && item.kind !== 'gift') return json({ error: 'Not found' }, 404);
-      const f = cleanFields(await readJson(request));
+      const body = await readJson(request);
+      const f = cleanFields(body);
       // Family members may fix a gift idea's details (wrong model, better link); only the owner changes the rest.
       const allowed = mine ? ['kind', 'url', 'title', 'image', 'store', 'notes', 'target_price', 'listed_price', 'priority', 'status']
                            : ['url', 'title', 'image', 'store', 'notes', 'listed_price'];
@@ -239,14 +240,24 @@ async function api(request, env, url, me) {
         if (k in f) { sets.push(`${k} = ?`); vals.push(f[k] === '' ? null : f[k]); }
       }
       if (!sets.length) return json({ ok: true });
-      if ('url' in f && (f.url || null) !== (item.url || null)) {
-        // New link: start price tracking fresh so the old product's prices don't mix in.
+      const newLink = 'url' in f && (f.url || null) !== (item.url || null);
+      if (newLink) {
+        // New link (different product, size or color): start price tracking fresh so the old prices don't mix in.
         sets.push('best_price = NULL', 'best_store = NULL', 'best_url = NULL', 'last_checked = NULL', 'alerted_price = NULL', 'check_note = NULL');
       }
+      if ('title' in f) { sets.push('auto_title = ?'); vals.push(autoTitle(body, f) ?? (f.title === item.title ? item.auto_title : null)); }
       if (!mine) { sets.push('edited_by = ?', "edited_at = datetime('now')"); vals.push(me.email); }
       sets.push("updated_at = datetime('now')");
       await db.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, id).run();
-      return json({ ok: true });
+      let checked = null;
+      if (newLink) {
+        await db.prepare('DELETE FROM prices WHERE item_id = ?').bind(id).run();
+        if (f.listed_price != null) {
+          await db.prepare('INSERT INTO prices (item_id, price, store, url, note) VALUES (?, ?, ?, ?, ?)').bind(id, f.listed_price, f.store || null, f.url || null, 'price when link changed').run();
+        }
+        if (f.url) { const r = await checkPrices(env, { id, limit: 1, force: true }); checked = r.items[0] || null; }
+      }
+      return json({ ok: true, newLink, checked });
     }
     if (!mine) return json({ error: 'Only the list owner can change this.' }, 403);
     if (m === 'DELETE') {
@@ -259,6 +270,13 @@ async function api(request, env, url, me) {
     }
   }
   return json({ error: 'Not found' }, 404);
+}
+
+// The title is "automatic" (kept in sync with the store page) when it is exactly what the page said.
+// Anything typed by hand (e.g. "Get the 2-pack") is kept as-is by later price checks.
+function autoTitle(body, f) {
+  const a = String(body.autoTitle || '').trim();
+  return a && f.title && a === f.title ? f.title : null;
 }
 
 async function itemDetail(db, item, me) {
@@ -297,7 +315,7 @@ function publicItem(r, hist) {
     id: r.id, owner: r.owner, kind: r.kind, url: r.url, title: r.title, image: r.image, store: r.store, notes: r.notes,
     target: r.target_price, listed: r.listed_price, priority: r.priority, status: r.status,
     best: r.best_price, bestStore: r.best_store, bestUrl: r.best_url, checked: r.last_checked, created: r.created_at, note: r.check_note,
-    watching: !!r.watching, editedBy: r.edited_name || null,
+    watching: !!r.watching, editedBy: r.edited_name || null, titleAuto: r.auto_title != null && r.auto_title === r.title,
     history: (hist || []).slice(-30).map((h) => ({ p: h.price, s: h.store, u: h.url, t: h.checked_at })),
   };
 }
@@ -521,6 +539,7 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
     try { p = await previewUrl(it.url); } catch (_) {}
     const price = p && p.price;
     const store = (p && p.store) || it.store;
+    await refreshDetails(db, it, p);
     if (!price) {
       await db.prepare(`UPDATE items SET last_checked = datetime('now'), check_note = ? WHERE id = ?`).bind(p && p.fetchError ? 'blocked' : 'no-price', it.id).run();
       result.items.push({ id: it.id, price: null });
@@ -571,6 +590,19 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
     try { await sendAlert(env, email, a); result.alerts += a.items.length; } catch (e) { console.log('alert email failed', e && (e.code || e.message)); result.emailError = e && (e.code || e.message); }
   }
   return result;
+}
+
+// Keep picture, store name and (automatic) title in sync with the store page.
+async function refreshDetails(db, it, p) {
+  if (!p || p.fetchError) return;
+  const sets = [], vals = [];
+  if (p.image && p.image !== it.image) { sets.push('image = ?'); vals.push(p.image); }
+  if (p.store && p.store !== it.store) { sets.push('store = ?'); vals.push(p.store); }
+  const titleIsAuto = it.auto_title != null && it.title === it.auto_title;
+  if (titleIsAuto && p.title && p.title !== it.title) { sets.push('title = ?', 'auto_title = ?'); vals.push(p.title, p.title); }
+  if (!sets.length) return;
+  await db.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, it.id).run();
+  if (p.image) it.image = p.image; if (titleIsAuto && p.title) it.title = p.title; // so alert emails show the fresh details
 }
 
 async function sendAlert(env, to, a) {
@@ -704,6 +736,7 @@ const APP_HTML = `
 <dialog id="dlg"><form class="ed" id="form" method="dialog">
   <h2 id="fTitle">Add an item</h2>
   <label>Link<input name="url" type="url" inputmode="url" placeholder="Paste a product link" autocomplete="off"></label>
+  <div class="acts" id="fRefreshRow" style="margin:-4px 0 0" hidden><button type="button" id="fRefresh" style="font-size:13px;padding:4px 10px">↻ Refresh details from link</button></div>
   <div class="pv" id="pv" hidden></div>
   <label>Name<input name="title" placeholder="Fills in from the link"></label>
   <p class="meta" id="fHint" hidden></p>
@@ -711,7 +744,7 @@ const APP_HTML = `
   <div class="row"><label>Price now<input name="listed" inputmode="decimal" placeholder="$"></label><label id="fTarget">Alert me under<input name="target" inputmode="decimal" placeholder="$ (optional)"></label></div>
   <label>Store<input name="store" placeholder="Auto"></label>
   <label>Notes (size, color, model…)<textarea name="notes"></textarea></label>
-  <input type="hidden" name="image">
+  <input type="hidden" name="image"><input type="hidden" name="autoTitle">
   <div class="foot"><button type="button" id="fCancel">Cancel</button><button class="pri" id="fSave" value="save">Save</button></div>
 </form></dialog>
 <script>${''}
@@ -933,6 +966,9 @@ function openForm(item, preset) {
   if (other) $('#fHint').textContent = 'Fix the name, model, link or notes on ' + (item.ownerName || 'their') + '’s gift idea. It will show “updated by ' + ME.name + '.” Claims stay hidden from them.';
   const v = item ? { url: item.url, title: item.title, kind: item.kind, listed: item.listed, target: item.target, store: item.store, notes: item.notes, image: item.image } : (preset || {});
   for (const [k, val] of Object.entries(v)) { if (k === 'kind') form.kind.value = val || 'self'; else if (form[k] && val != null) form[k].value = val; }
+  form.autoTitle.value = item && item.titleAuto ? item.title : '';
+  if (item) pvFor = item.url || ''; // don't re-read the link just for opening the form
+  $('#fRefreshRow').hidden = !item;
   if (!item && VIEW === 'mine' && FILTER === 'gift' && !(preset && preset.kind)) form.kind.value = 'gift';
   dlg.showModal();
   if (!item && v.url) preview(); else if (!item) setTimeout(() => form.url.focus(), 50);
@@ -941,19 +977,23 @@ $('#addBtn').onclick = () => openForm(null);
 $('#fCancel').onclick = () => dlg.close();
 let pvTimer, pvFor = '';
 form.url.addEventListener('input', () => { clearTimeout(pvTimer); pvTimer = setTimeout(preview, 500); });
-async function preview() {
+$('#fRefresh').onclick = () => { pvFor = ''; preview(true); };
+async function preview(force) {
   const u = form.url.value.trim();
   if (!/^https?:\\/\\//.test(u) || u === pvFor) return;
   pvFor = u;
-  if (!EDIT) form.image.value = '';
+  // Editing and the link changed (or Refresh was tapped): replace name, price, store and picture with the new product's.
+  const overwrite = !!EDIT && (force === true || u !== (EDIT.url || ''));
+  if (!EDIT || overwrite) form.image.value = '';
   const pv = $('#pv'); pv.hidden = false; pv.textContent = 'Looking up the link…';
   try {
     const p = await call('/api/preview', { method: 'POST', body: { url: u } });
     if (u !== form.url.value.trim()) return;
-    if (p.title && !form.title.value) form.title.value = p.title;
-    if (p.price != null && !form.listed.value) form.listed.value = p.price;
-    if (p.store && !form.store.value) form.store.value = p.store;
-    form.image.value = p.image || '';
+    if (p.title && (overwrite || !form.title.value)) form.title.value = p.title;
+    if (p.price != null && (overwrite || !form.listed.value)) form.listed.value = p.price;
+    if (p.store && (overwrite || !form.store.value)) form.store.value = p.store;
+    form.image.value = p.image || (overwrite ? '' : form.image.value);
+    form.autoTitle.value = p.title || '';
     pv.innerHTML = (p.image ? '<img src="' + esc(p.image) + '" alt="">' : '') + '<span>' + (p.title ? 'Found it' + (p.price != null ? ' · ' + money(p.price) : '') + '. Check the name and price.' : 'Couldn\\'t read that page. Type a name and price and the price check will fill in the rest.') + '</span>';
   } catch (e) { pv.textContent = 'Couldn\\'t look that up. Fill in the name yourself.'; }
 }
@@ -962,9 +1002,10 @@ form.addEventListener('submit', async (e) => {
   const fd = Object.fromEntries(new FormData(form));
   const btn = $('#fSave'); btn.disabled = true;
   try {
-    if (EDIT) await call('/api/items/' + EDIT.id, { method: 'PATCH', body: fd });
+    let r = null;
+    if (EDIT) r = await call('/api/items/' + EDIT.id, { method: 'PATCH', body: fd });
     else await call('/api/items', { method: 'POST', body: fd });
-    dlg.close(); toast(EDIT ? 'Saved' : 'Added');
+    dlg.close(); toast(!EDIT ? 'Added' : r && r.newLink ? (r.checked && r.checked.price != null ? 'Saved · new link checked: ' + money(r.checked.price) : 'Saved · new link') : 'Saved');
     if (!EDIT && VIEW !== 'mine') { VIEW = 'mine'; history.replaceState(null, '', '/'); tabs(); }
     show();
   } catch (err) { toast(err.message); }
