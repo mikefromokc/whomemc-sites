@@ -5,14 +5,25 @@
 // Each person has one list. Every item is either:
 //   kind = 'self' – something I'm buying myself (price tracking, target price)
 //   kind = 'gift' – a gift idea; family can claim it / mark it purchased. The owner never sees claims.
-// Prices are filled in by a scheduled Claude task that writes to the `prices` table and the items.best_* columns.
+// Prices: an hourly cron re-reads each item's own product page (each item about twice a day) and records the price.
+// Alerts: when a price hits the owner's target (or drops 10%+), the owner gets one email per run, but only owners with
+// users.alerts = 1 (and the address must be a verified Email Routing destination). Sent from alerts@whomemc.com.
 //
 // Local dev: `npx wrangler dev` with DEV_EMAIL in .dev.vars signs you in as that person. Never set DEV_EMAIL on the deployed Worker.
 
 const PAGE_TITLE = 'Wishlist';
+const SITE_URL = 'https://wishlist.whomemc.com';
+const ALERT_FROM = { email: 'alerts@whomemc.com', name: 'Wishlist' };
+const CHECK_EVERY_HOURS = 11;   // an item is due again after this long (cron runs hourly → about twice a day)
+const CHECKS_PER_RUN = 4;       // keep each run small for the Workers free plan
+const DROP_ALERT = 0.10;        // also alert on a 10%+ drop vs. the last recorded price
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(checkPrices(env, { limit: CHECKS_PER_RUN }).then((r) => console.log('price check', JSON.stringify(r))));
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === '/robots.txt') return text('User-agent: *\nDisallow: /\n');
@@ -107,6 +118,11 @@ async function api(request, env, url, me) {
   if (path === '/api/me' && m === 'GET') {
     const users = (await db.prepare('SELECT email, name FROM users ORDER BY created_at, name').all()).results;
     return json({ me, users });
+  }
+
+  if (path === '/api/check' && m === 'POST') {
+    const r = await checkPrices(env, { owner: me.email, limit: 8, force: true });
+    return json(r);
   }
 
   if (path === '/api/preview' && m === 'POST') {
@@ -220,7 +236,7 @@ function publicItem(r, hist) {
   return {
     id: r.id, owner: r.owner, kind: r.kind, url: r.url, title: r.title, image: r.image, store: r.store, notes: r.notes,
     target: r.target_price, listed: r.listed_price, priority: r.priority, status: r.status,
-    best: r.best_price, bestStore: r.best_store, bestUrl: r.best_url, checked: r.last_checked, created: r.created_at,
+    best: r.best_price, bestStore: r.best_store, bestUrl: r.best_url, checked: r.last_checked, created: r.created_at, note: r.check_note,
     history: (hist || []).slice(-30).map((h) => ({ p: h.price, s: h.store, u: h.url, t: h.checked_at })),
   };
 }
@@ -365,6 +381,79 @@ async function previewUrl(raw) {
   return out;
 }
 
+// ---------- price checks + email alerts ----------
+async function checkPrices(env, { owner = null, limit = CHECKS_PER_RUN, force = false } = {}) {
+  const db = env.DB;
+  const due = force ? '' : `AND (last_checked IS NULL OR last_checked < datetime('now', '-${CHECK_EVERY_HOURS} hours'))`;
+  const rows = (await db.prepare(
+    `SELECT i.*, u.name AS owner_name, u.alerts AS owner_alerts FROM items i JOIN users u ON u.email = i.owner
+      WHERE i.status = 'active' AND i.url IS NOT NULL ${owner ? 'AND i.owner = ?' : ''} ${due}
+      ORDER BY i.last_checked IS NOT NULL, i.last_checked LIMIT ${Number(limit) || 4}`).bind(...(owner ? [owner] : [])).all()).results;
+  const result = { checked: 0, priced: 0, alerts: 0, items: [] };
+  const alertsByOwner = {};
+  for (const it of rows) {
+    result.checked++;
+    let p = null;
+    try { p = await previewUrl(it.url); } catch (_) {}
+    const price = p && p.price;
+    const store = (p && p.store) || it.store;
+    if (!price) {
+      await db.prepare(`UPDATE items SET last_checked = datetime('now'), check_note = ? WHERE id = ?`).bind(p && p.fetchError ? 'blocked' : 'no-price', it.id).run();
+      result.items.push({ id: it.id, price: null });
+      continue;
+    }
+    result.priced++;
+    const last = await db.prepare('SELECT price, checked_at FROM prices WHERE item_id = ? ORDER BY checked_at DESC, id DESC LIMIT 1').bind(it.id).first();
+    // Keep history small: record when the price changed or the last record is older than ~20 hours.
+    const stale = !last || (Date.now() - Date.parse(last.checked_at.replace(' ', 'T') + 'Z')) > 20 * 3600e3;
+    if (!last || last.price !== price || stale) {
+      await db.prepare('INSERT INTO prices (item_id, price, store, url, note) VALUES (?, ?, ?, ?, ?)').bind(it.id, price, store, it.url, 'auto check').run();
+    }
+    // Best price = today's store price, unless another store was cheaper within the last 7 days.
+    const other = await db.prepare(`SELECT price, store, url FROM prices WHERE item_id = ? AND checked_at > datetime('now','-7 days')
+      AND url IS NOT NULL AND url != ? ORDER BY price LIMIT 1`).bind(it.id, it.url).first();
+    const best = other && other.price < price ? other : { price, store, url: it.url };
+    await db.prepare(`UPDATE items SET best_price = ?, best_store = ?, best_url = ?, last_checked = datetime('now'), check_note = 'ok' WHERE id = ?`)
+      .bind(best.price, best.store, best.url, it.id).run();
+    result.items.push({ id: it.id, price });
+
+    // Alert rules
+    const hitTarget = it.target_price != null && price <= it.target_price;
+    const dropped = last && last.price > 0 && price <= last.price * (1 - DROP_ALERT);
+    const already = it.alerted_price != null && price >= it.alerted_price;
+    if ((hitTarget || dropped) && !already) {
+      if (it.owner_alerts) (alertsByOwner[it.owner] ||= { name: it.owner_name, items: [] }).items.push({ it, price, store, was: last && last.price, hitTarget, dropped });
+      await db.prepare('UPDATE items SET alerted_price = ? WHERE id = ?').bind(price, it.id).run();
+    } else if (it.alerted_price != null && it.target_price != null && price > it.target_price) {
+      await db.prepare('UPDATE items SET alerted_price = NULL WHERE id = ?').bind(it.id).run(); // re-arm once it goes back up
+    }
+  }
+  for (const [email, a] of Object.entries(alertsByOwner)) {
+    try { await sendAlert(env, email, a); result.alerts += a.items.length; } catch (e) { console.log('alert email failed', e && (e.code || e.message)); result.emailError = e && (e.code || e.message); }
+  }
+  return result;
+}
+
+async function sendAlert(env, to, a) {
+  if (!env.EMAIL) throw new Error('no EMAIL binding');
+  const money = (n) => '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 });
+  const esc = (x) => String(x ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const line = (x) => `${x.it.title}: ${money(x.price)} at ${x.store || 'the store'}` +
+    (x.hitTarget ? ` (your target: ${money(x.it.target_price)})` : '') + (x.was && x.was > x.price ? ` (was ${money(x.was)})` : '');
+  const subject = a.items.length === 1 ? `Price drop: ${a.items[0].it.title.slice(0, 60)} is ${money(a.items[0].price)}` : `${a.items.length} price drops on your wishlist`;
+  const text = a.items.map((x) => '• ' + line(x) + '\n  ' + x.it.url).join('\n\n') + `\n\nOpen your list: ${SITE_URL}`;
+  const html = `<div style="font:15px/1.5 -apple-system,system-ui,sans-serif;color:#1d1d1f;max-width:560px">` +
+    a.items.map((x) => `<table role="presentation" style="margin:0 0 16px;border-collapse:collapse"><tr>` +
+      (x.it.image ? `<td style="padding-right:12px;vertical-align:top"><img src="${esc(x.it.image)}" width="72" height="72" style="object-fit:contain;border-radius:8px;background:#f2f0ed" alt=""></td>` : '') +
+      `<td style="vertical-align:top"><a href="${esc(x.it.url)}" style="color:#1d1d1f;font-weight:600;text-decoration:none">${esc(x.it.title)}</a><br>` +
+      `<span style="font-size:18px;font-weight:700;color:#2e8b57">${money(x.price)}</span> at ${esc(x.store || 'the store')}` +
+      (x.was && x.was > x.price ? ` <s style="color:#6e6e73">${money(x.was)}</s>` : '') +
+      (x.hitTarget ? `<br><span style="color:#2e8b57">Under your ${money(x.it.target_price)} target</span>` : '') +
+      `</td></tr></table>`).join('') +
+    `<p><a href="${SITE_URL}" style="color:#c0392b">Open your wishlist</a></p></div>`;
+  await env.EMAIL.send({ from: ALERT_FROM, to, subject, text, html });
+}
+
 // ---------- helpers ----------
 function cookie(request, name) {
   const m = (request.headers.get('cookie') || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
@@ -499,7 +588,7 @@ async function show() {
     if (j.mine) {
       head = '<div class="bar">' + [['all', 'All'], ['self', '🔒 Buying'], ['gift', '🎁 Gift ideas']].map(([k, n]) => '<button class="seg tab' + (FILTER === k ? ' on' : '') + '" data-f="' + k + '">' + n + '</button>').join('') + '</div>';
       if (FILTER !== 'all') items = items.filter((i) => i.kind === FILTER);
-      head += '<p class="meta">🔒 Buying items are private to you. 🎁 Gift ideas are shared with the family.</p>';
+      head += '<p class="meta">🔒 Buying items are private to you. 🎁 Gift ideas are shared with the family. Prices are checked about twice a day. <button class="seg" id="checkNow" style="font-size:12px;padding:3px 9px">Check now</button></p>';
     } else {
       head = '<p class="meta" style="margin-top:12px">' + esc(name) + '\\'s gift ideas. Claim one so nobody doubles up. ' + esc(name) + ' won\\'t see who claimed what.</p>';
     }
@@ -529,7 +618,7 @@ function card(i) {
     else if (i.target != null) price += ' <span class="meta">· target ' + money(i.target) + '</span>';
     if (i.history.length > 1 && now <= lowest) price += ' <span class="deal">· lowest yet</span>';
     price += '</div>';
-    if (i.checked) price += '<div class="meta">Checked ' + ago(i.checked) + '</div>';
+    if (i.checked) price += '<div class="meta">Checked ' + ago(i.checked) + (i.note === 'blocked' ? ' · store blocked the last check' : '') + '</div>';
   } else if (i.target != null) price = '<div class="price meta">Target ' + money(i.target) + ' · price not checked yet</div>';
   const hist = i.history.length > 1 ? '<details class="hist"><summary>Price history (' + i.history.length + ')</summary>' + spark(i.history) +
     i.history.slice().reverse().slice(0, 10).map((h) => '<div>' + money(h.p) + (h.s ? ' · ' + esc(h.s) : '') + ' · ' + ago(h.t) + '</div>').join('') + '</details>' : '';
@@ -556,6 +645,12 @@ function card(i) {
 let CACHE = {};
 $('#main').onclick = async (e) => {
   const f = e.target.closest('[data-f]'); if (f) { FILTER = f.dataset.f; return show(); }
+  if (e.target.id === 'checkNow') {
+    e.target.disabled = true; e.target.textContent = 'Checking…';
+    try { const r = await call('/api/check', { method: 'POST' }); toast('Checked ' + r.checked + ' item' + (r.checked === 1 ? '' : 's') + (r.alerts ? ' · ' + r.alerts + ' alert email sent' : '')); }
+    catch (err) { toast(err.message); }
+    return show();
+  }
   const b = e.target.closest('button[data-a]'); if (!b) return;
   const id = b.dataset.id, a = b.dataset.a;
   b.disabled = true;

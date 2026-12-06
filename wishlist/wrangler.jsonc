@@ -5,6 +5,10 @@
   "observability": { "enabled": true },
   // Icons and favicons; everything else is handled by worker.js.
   "assets": { "directory": "./public" },
+  // Hourly price check; each item is re-checked about every 11 hours (see worker.js).
+  "triggers": { "crons": ["17 * * * *"] },
+  // Alert emails. Without an onboarded sending domain this can only reach verified Email Routing addresses.
+  "send_email": [{ "name": "EMAIL" }],
   // Only reachable on the custom domain, which sits behind Cloudflare Access.
   "workers_dev": false,
   "preview_urls": false,
