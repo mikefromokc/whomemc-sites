@@ -22,6 +22,8 @@ const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(checkPrices(env, { limit: CHECKS_PER_RUN }).then((r) => console.log('price check', JSON.stringify(r))));
+    // Once a day (00:xx UTC = early evening Central): email each person the new gift ideas others added.
+    if (new Date(event.scheduledTime || Date.now()).getUTCHours() === 0) ctx.waitUntil(sendDigests(env).then((r) => console.log('digest', JSON.stringify(r))));
   },
 
   async fetch(request, env, ctx) {
@@ -135,10 +137,11 @@ async function api(request, env, url, me) {
     const mine = owner === me.email;
     // Others only see gift ideas; claims are hidden from the list owner.
     const rows = (await db.prepare(
-      `SELECT i.*, c.claimer, c.status AS claim_status, u.name AS claimer_name
+      `SELECT i.*, c.claimer, c.status AS claim_status, u.name AS claimer_name, w.email AS watching, e.name AS edited_name
          FROM items i LEFT JOIN claims c ON c.item_id = i.id LEFT JOIN users u ON u.email = c.claimer
+         LEFT JOIN watches w ON w.item_id = i.id AND w.email = ? LEFT JOIN users e ON e.email = i.edited_by
         WHERE i.owner = ? ${mine ? '' : "AND i.kind = 'gift'"} AND i.status != 'archived'
-        ORDER BY (i.status = 'bought'), i.created_at DESC`).bind(owner).all()).results;
+        ORDER BY (i.status = 'bought'), i.created_at DESC`).bind(me.email, owner).all()).results;
     const ids = rows.map((r) => r.id);
     const hist = await historyFor(db, ids);
     const items = rows.map((r) => {
@@ -151,8 +154,9 @@ async function api(request, env, url, me) {
 
   if (path === '/api/claims' && m === 'GET') {
     const rows = (await db.prepare(
-      `SELECT i.*, c.status AS claim_status, u.name AS owner_name
+      `SELECT i.*, c.status AS claim_status, u.name AS owner_name, w.email AS watching, e.name AS edited_name
          FROM claims c JOIN items i ON i.id = c.item_id JOIN users u ON u.email = i.owner
+         LEFT JOIN watches w ON w.item_id = i.id AND w.email = c.claimer LEFT JOIN users e ON e.email = i.edited_by
         WHERE c.claimer = ? AND i.status != 'archived' ORDER BY u.name, i.created_at`).bind(me.email).all()).results;
     const hist = await historyFor(db, rows.map((r) => r.id));
     return json({ items: rows.map((r) => ({ ...publicItem(r, hist[r.id]), ownerName: r.owner_name, claim: { status: r.claim_status, byMe: true } })) });
@@ -179,7 +183,7 @@ async function api(request, env, url, me) {
     return json({ ok: true, id: r.id });
   }
 
-  const im = path.match(/^\/api\/items\/(\d+)(\/claim|\/check)?$/);
+  const im = path.match(/^\/api\/items\/(\d+)(\/claim|\/check|\/watch)?$/);
   if (im) {
     const id = Number(im[1]);
     const item = await db.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
@@ -200,6 +204,15 @@ async function api(request, env, url, me) {
       return json({ ...(await itemDetail(db, fresh, me)), check: r.items[0] || null, alerts: r.alerts });
     }
 
+    if (im[2] === '/watch') {
+      if (m !== 'POST') return json({ error: 'method not allowed' }, 405);
+      if (mine || item.kind !== 'gift') return json({ error: 'You can watch gift ideas on someone else\'s list.' }, 400);
+      const b = await readJson(request);
+      if (b.on === false) await db.prepare('DELETE FROM watches WHERE item_id = ? AND email = ?').bind(id, me.email).run();
+      else await db.prepare('INSERT OR IGNORE INTO watches (item_id, email) VALUES (?, ?)').bind(id, me.email).run();
+      return json({ ok: true, watching: b.on !== false });
+    }
+
     if (im[2] === '/claim') { // claim
       if (m !== 'POST') return json({ error: 'method not allowed' }, 405);
       if (mine || item.kind !== 'gift') return json({ error: 'You can only claim gift ideas on someone else\'s list.' }, 400);
@@ -210,22 +223,32 @@ async function api(request, env, url, me) {
       else if (b.status === 'claimed' || b.status === 'purchased') {
         await db.prepare(`INSERT INTO claims (item_id, claimer, status) VALUES (?, ?, ?)
           ON CONFLICT(item_id) DO UPDATE SET status = excluded.status`).bind(id, me.email, b.status).run();
+        if (b.status === 'claimed') await db.prepare('INSERT OR IGNORE INTO watches (item_id, email) VALUES (?, ?)').bind(id, me.email).run();
       } else return json({ error: 'bad status' }, 400);
       return json({ ok: true });
     }
 
-    if (!mine) return json({ error: 'Only the list owner can change this.' }, 403);
     if (m === 'PATCH') {
+      if (!mine && item.kind !== 'gift') return json({ error: 'Not found' }, 404);
       const f = cleanFields(await readJson(request));
+      // Family members may fix a gift idea's details (wrong model, better link); only the owner changes the rest.
+      const allowed = mine ? ['kind', 'url', 'title', 'image', 'store', 'notes', 'target_price', 'listed_price', 'priority', 'status']
+                           : ['url', 'title', 'image', 'store', 'notes', 'listed_price'];
       const sets = [], vals = [];
-      for (const k of ['kind', 'url', 'title', 'image', 'store', 'notes', 'target_price', 'listed_price', 'priority', 'status']) {
+      for (const k of allowed) {
         if (k in f) { sets.push(`${k} = ?`); vals.push(f[k] === '' ? null : f[k]); }
       }
       if (!sets.length) return json({ ok: true });
+      if ('url' in f && (f.url || null) !== (item.url || null)) {
+        // New link: start price tracking fresh so the old product's prices don't mix in.
+        sets.push('best_price = NULL', 'best_store = NULL', 'best_url = NULL', 'last_checked = NULL', 'alerted_price = NULL', 'check_note = NULL');
+      }
+      if (!mine) { sets.push('edited_by = ?', "edited_at = datetime('now')"); vals.push(me.email); }
       sets.push("updated_at = datetime('now')");
       await db.prepare(`UPDATE items SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, id).run();
       return json({ ok: true });
     }
+    if (!mine) return json({ error: 'Only the list owner can change this.' }, 403);
     if (m === 'DELETE') {
       await db.batch([
         db.prepare('DELETE FROM prices WHERE item_id = ?').bind(id),
@@ -255,6 +278,9 @@ async function itemDetail(db, item, me) {
   out.stores = stores;
   out.lowest = hist.length ? hist.reduce((a, b) => (b.price < a.price ? b : a)) : null;
   out.mine = item.owner === me.email;
+  out.watching = !!(await db.prepare('SELECT 1 FROM watches WHERE item_id = ? AND email = ?').bind(item.id, me.email).first());
+  if (item.edited_by) { const e = await db.prepare('SELECT name FROM users WHERE email = ?').bind(item.edited_by).first(); out.editedBy = e && e.name; }
+  if (!out.mine) { const o = await db.prepare('SELECT name FROM users WHERE email = ?').bind(item.owner).first(); out.ownerName = o && o.name; }
   return out;
 }
 
@@ -271,6 +297,7 @@ function publicItem(r, hist) {
     id: r.id, owner: r.owner, kind: r.kind, url: r.url, title: r.title, image: r.image, store: r.store, notes: r.notes,
     target: r.target_price, listed: r.listed_price, priority: r.priority, status: r.status,
     best: r.best_price, bestStore: r.best_store, bestUrl: r.best_url, checked: r.last_checked, created: r.created_at, note: r.check_note,
+    watching: !!r.watching, editedBy: r.edited_name || null,
     history: (hist || []).slice(-30).map((h) => ({ p: h.price, s: h.store, u: h.url, t: h.checked_at })),
   };
 }
@@ -438,6 +465,7 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
     }
     result.priced++;
     const last = await db.prepare('SELECT price, checked_at FROM prices WHERE item_id = ? ORDER BY checked_at DESC, id DESC LIMIT 1').bind(it.id).first();
+    const prevLow = (await db.prepare('SELECT MIN(price) AS m FROM prices WHERE item_id = ?').bind(it.id).first() || {}).m;
     // Keep history small: record when the price changed or the last record is older than ~20 hours.
     const stale = !last || (Date.now() - Date.parse(last.checked_at.replace(' ', 'T') + 'Z')) > 20 * 3600e3;
     if (!last || last.price !== price || stale) {
@@ -461,6 +489,20 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
     } else if (it.alerted_price != null && it.target_price != null && price > it.target_price) {
       await db.prepare('UPDATE items SET alerted_price = NULL WHERE id = ?').bind(it.id).run(); // re-arm once it goes back up
     }
+
+    // Watchers of a gift idea (people shopping for the owner): alert on a 10%+ drop or a new low.
+    if (it.kind === 'gift') {
+      const newLow = prevLow != null && price < prevLow * 0.97;
+      if (dropped || newLow) {
+        const ws = (await db.prepare(`SELECT w.email, w.alerted_price, u.alerts FROM watches w JOIN users u ON u.email = w.email
+          WHERE w.item_id = ? AND w.email != ?`).bind(it.id, it.owner).all()).results;
+        for (const w of ws) {
+          if (w.alerted_price != null && price >= w.alerted_price) continue;
+          if (w.alerts) (alertsByOwner[w.email] ||= { items: [] }).items.push({ it, price, store, was: (last && last.price) || prevLow, forName: it.owner_name });
+          await db.prepare('UPDATE watches SET alerted_price = ? WHERE item_id = ? AND email = ?').bind(price, it.id, w.email).run();
+        }
+      }
+    }
   }
   for (const [email, a] of Object.entries(alertsByOwner)) {
     try { await sendAlert(env, email, a); result.alerts += a.items.length; } catch (e) { console.log('alert email failed', e && (e.code || e.message)); result.emailError = e && (e.code || e.message); }
@@ -472,7 +514,7 @@ async function sendAlert(env, to, a) {
   if (!env.EMAIL) throw new Error('no EMAIL binding');
   const money = (n) => '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 });
   const esc = (x) => String(x ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const line = (x) => `${x.it.title}: ${money(x.price)} at ${x.store || 'the store'}` +
+  const line = (x) => `${x.it.title}${x.forName ? ` (gift idea for ${x.forName})` : ''}: ${money(x.price)} at ${x.store || 'the store'}` +
     (x.hitTarget ? ` (your target: ${money(x.it.target_price)})` : '') + (x.was && x.was > x.price ? ` (was ${money(x.was)})` : '');
   const subject = a.items.length === 1 ? `Price drop: ${a.items[0].it.title.slice(0, 60)} is ${money(a.items[0].price)}` : `${a.items.length} price drops on your wishlist`;
   const text = a.items.map((x) => '• ' + line(x) + '\n  ' + x.it.url).join('\n\n') + `\n\nOpen your list: ${SITE_URL}`;
@@ -480,12 +522,43 @@ async function sendAlert(env, to, a) {
     a.items.map((x) => `<table role="presentation" style="margin:0 0 16px;border-collapse:collapse"><tr>` +
       (x.it.image ? `<td style="padding-right:12px;vertical-align:top"><img src="${esc(x.it.image)}" width="72" height="72" style="object-fit:contain;border-radius:8px;background:#f2f0ed" alt=""></td>` : '') +
       `<td style="vertical-align:top"><a href="${esc(x.it.url)}" style="color:#1d1d1f;font-weight:600;text-decoration:none">${esc(x.it.title)}</a><br>` +
+      (x.forName ? `<span style="color:#6e6e73;font-size:13px">Gift idea for ${esc(x.forName)}</span><br>` : '') +
       `<span style="font-size:18px;font-weight:700;color:#2e8b57">${money(x.price)}</span> at ${esc(x.store || 'the store')}` +
       (x.was && x.was > x.price ? ` <s style="color:#6e6e73">${money(x.was)}</s>` : '') +
       (x.hitTarget ? `<br><span style="color:#2e8b57">Under your ${money(x.it.target_price)} target</span>` : '') +
       `</td></tr></table>`).join('') +
     `<p><a href="${SITE_URL}" style="color:#c0392b">Open your wishlist</a></p></div>`;
   await env.EMAIL.send({ from: ALERT_FROM, to, subject, text, html });
+}
+
+async function sendDigests(env) {
+  const db = env.DB;
+  const users = (await db.prepare('SELECT email, name, last_digest FROM users WHERE alerts = 1').all()).results;
+  const out = { sent: 0 };
+  for (const u of users) {
+    const since = u.last_digest || '1970-01-01';
+    const items = (await db.prepare(`SELECT i.id, i.title, i.url, i.image, i.best_price, i.listed_price, i.store, o.name AS owner_name
+        FROM items i JOIN users o ON o.email = i.owner
+       WHERE i.kind = 'gift' AND i.status = 'active' AND i.owner != ? AND i.created_at > ? ORDER BY o.name, i.created_at`).bind(u.email, since).all()).results;
+    await db.prepare("UPDATE users SET last_digest = datetime('now') WHERE email = ?").bind(u.email).run();
+    if (!items.length || !env.EMAIL) continue;
+    const money = (n) => (n == null ? '' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 }));
+    const esc = (x) => String(x ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const names = [...new Set(items.map((i) => i.owner_name))];
+    const subject = items.length === 1 ? `${items[0].owner_name} added a gift idea: ${items[0].title.slice(0, 50)}`
+      : `New gift ideas from ${names.length === 1 ? names[0] : names.slice(0, -1).join(', ') + ' and ' + names.slice(-1)}`;
+    const text = items.map((i) => `• ${i.owner_name}: ${i.title}${(i.best_price ?? i.listed_price) != null ? ' (' + money(i.best_price ?? i.listed_price) + ')' : ''}${i.url ? '\n  ' + i.url : ''}`).join('\n') +
+      `\n\nSee their lists: ${SITE_URL}`;
+    const html = `<div style="font:15px/1.5 -apple-system,system-ui,sans-serif;color:#1d1d1f;max-width:560px"><p>New gift ideas on the family wishlist:</p>` +
+      items.map((i) => `<table role="presentation" style="margin:0 0 14px;border-collapse:collapse"><tr>` +
+        (i.image ? `<td style="padding-right:12px;vertical-align:top"><img src="${esc(i.image)}" width="64" height="64" style="object-fit:contain;border-radius:8px;background:#f2f0ed" alt=""></td>` : '') +
+        `<td style="vertical-align:top"><span style="color:#6e6e73;font-size:13px">${esc(i.owner_name)}</span><br>` +
+        (i.url ? `<a href="${esc(i.url)}" style="color:#1d1d1f;font-weight:600;text-decoration:none">${esc(i.title)}</a>` : `<b>${esc(i.title)}</b>`) +
+        ((i.best_price ?? i.listed_price) != null ? `<br>${money(i.best_price ?? i.listed_price)}${i.store ? ' at ' + esc(i.store) : ''}` : '') + `</td></tr></table>`).join('') +
+      `<p><a href="${SITE_URL}" style="color:#c0392b">Open the wishlist</a> to claim one. They won't see who claimed it.</p></div>`;
+    try { await env.EMAIL.send({ from: ALERT_FROM, to: u.email, subject, text, html }); out.sent++; } catch (e) { console.log('digest email failed', u.email, e && (e.code || e.message)); }
+  }
+  return out;
 }
 
 // ---------- helpers ----------
@@ -517,7 +590,7 @@ function page(title, body) {
 const CSS = `
 :root{--bg:#f6f4f1;--card:#fff;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e0db;--acc:#c0392b;--grn:#2e8b57;--amb:#b7791f;--chip:#efece8}
 @media (prefers-color-scheme:dark){:root{--bg:#141414;--card:#1f1f21;--fg:#f2f2f2;--mut:#a1a1a6;--line:#333;--chip:#2a2a2c;--acc:#e0584a;--grn:#4cb782}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
 .wrap{max-width:760px;margin:0 auto;padding:12px 14px calc(90px + env(safe-area-inset-bottom))}
 header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
 .hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:19px;font-weight:650;letter-spacing:-.01em;margin:0;flex:1}.logo{border-radius:7px;display:block}.hd .who{color:var(--mut);font-size:14px}
@@ -570,8 +643,9 @@ const APP_HTML = `
   <label>Link<input name="url" type="url" inputmode="url" placeholder="Paste a product link" autocomplete="off"></label>
   <div class="pv" id="pv" hidden></div>
   <label>Name<input name="title" placeholder="Fills in from the link"></label>
-  <div class="kind"><label><input type="radio" name="kind" value="self" checked><span>🔒 I'm buying it<br><small>Only you see it</small></span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea<br><small>Family can see and claim it</small></span></label></div>
-  <div class="row"><label>Price now<input name="listed" inputmode="decimal" placeholder="$"></label><label>Alert me under<input name="target" inputmode="decimal" placeholder="$ (optional)"></label></div>
+  <p class="meta" id="fHint" hidden></p>
+  <div class="kind" id="fKind"><label><input type="radio" name="kind" value="self" checked><span>🔒 I'm buying it<br><small>Only you see it</small></span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea<br><small>Family can see and claim it</small></span></label></div>
+  <div class="row"><label>Price now<input name="listed" inputmode="decimal" placeholder="$"></label><label id="fTarget">Alert me under<input name="target" inputmode="decimal" placeholder="$ (optional)"></label></div>
   <label>Store<input name="store" placeholder="Auto"></label>
   <label>Notes (size, color, model…)<textarea name="notes"></textarea></label>
   <input type="hidden" name="image">
@@ -672,16 +746,19 @@ function card(i) {
       '<button data-a="del" data-id="' + i.id + '">Delete</button></div>';
   } else if (i.kind === 'gift') {
     const c = i.claim;
-    if (!c) acts = '<div class="acts"><button class="pri" data-a="claim" data-id="' + i.id + '">I\\'ll get this</button></div>';
+    if (!c) acts = '<div class="acts"><button class="pri" data-a="claim" data-id="' + i.id + '">I’ll get this</button><button data-a="purchased" data-id="' + i.id + '">I bought this</button></div>';
     else if (c.byMe) acts = '<div class="claimed me">' + (c.status === 'purchased' ? '✓ You bought this' : '✓ You claimed this') + '</div><div class="acts">' +
       (c.status === 'purchased' ? '' : '<button class="ok" data-a="purchased" data-id="' + i.id + '">Mark purchased</button>') + '<button data-a="unclaim" data-id="' + i.id + '">Unclaim</button></div>';
     else acts = '<div class="claimed">' + (c.status === 'purchased' ? 'Already bought by ' : 'Claimed by ') + esc(c.name || 'someone') + '</div>';
+    acts += '<div class="acts slim">' + (i.watching ? '<button data-a="unwatch" data-id="' + i.id + '">★ Watching price</button>' : '<button data-a="watch" data-id="' + i.id + '">☆ Watch price</button>') +
+      '<button data-a="edit" data-id="' + i.id + '">✎ Fix details</button></div>';
   }
   const img = i.image ? ' style="background-image:url(&quot;' + esc(i.image) + '&quot;)"' : '';
   const title = i.url ? '<a href="' + esc(i.url) + '" target="_blank" rel="noopener">' + esc(i.title) + '</a>' : esc(i.title);
   return '<article class="card' + (i.status === 'bought' ? ' bought' : '') + '"><div class="thumb"' + img + '>' + (i.image ? '' : (i.kind === 'gift' ? '🎁' : '🛒')) + '</div><div class="body">' +
     '<p class="t">' + title + '</p><div class="meta">' + (mine ? '<span class="chip ' + i.kind + '" title="' + (i.kind === 'gift' ? 'Your family can see this' : 'Only you can see this') + '">' + (i.kind === 'gift' ? '🎁 Gift idea · shared' : '🔒 Buying · private') + '</span>' : '') +
-    (i.store ? '<span>' + esc(i.store) + '</span>' : '') + (i.ownerName ? '<span>for ' + esc(i.ownerName) + '</span>' : '') + '</div>' +
+    (i.store ? '<span>' + esc(i.store) + '</span>' : '') + (i.ownerName ? '<span>for ' + esc(i.ownerName) + '</span>' : '') +
+    (i.editedBy ? '<span>✎ updated by ' + esc(i.editedBy === ME.name ? 'you' : i.editedBy) + '</span>' : '') + '</div>' +
     price + hist + (i.notes ? '<div class="notes">' + esc(i.notes) + '</div>' : '') + acts + '</div></article>';
 }
 
@@ -770,7 +847,8 @@ $('#main').onclick = async (e) => {
       const r = await call('/api/items/' + id + '/check', { method: 'POST' });
       toast(r.check && r.check.price != null ? 'Now ' + money(r.check.price) + ' at ' + (r.store || 'the store') : 'Couldn’t read a price from the store page');
     }
-    if (a === 'edit') { const j = await call('/api/items?owner=' + encodeURIComponent(ME.email)); openForm(j.items.find((x) => String(x.id) === id)); b.disabled = false; return; }
+    if (a === 'edit') { openForm(await call('/api/items/' + id)); b.disabled = false; return; }
+    if (a === 'watch' || a === 'unwatch') { await call('/api/items/' + id + '/watch', { method: 'POST', body: { on: a === 'watch' } }); toast(a === 'watch' ? 'Watching. You’ll get an email if the price drops.' : 'Stopped watching'); }
     if (a === 'del') { if (!confirm('Delete this item?')) { b.disabled = false; return; } await call('/api/items/' + id, { method: 'DELETE' }); toast('Deleted'); }
     if (a === 'bought') { await call('/api/items/' + id, { method: 'PATCH', body: { status: 'bought' } }); toast('Marked bought'); }
     if (a === 'unbuy') await call('/api/items/' + id, { method: 'PATCH', body: { status: 'active' } });
@@ -785,7 +863,11 @@ const form = $('#form'), dlg = $('#dlg');
 function openForm(item, preset) {
   EDIT = item || null;
   form.reset(); form.image.value = ''; pvFor = ''; $('#pv').hidden = true;
-  $('#fTitle').textContent = item ? 'Edit item' : 'Add an item';
+  const other = !!(item && item.mine === false);
+  $('#fTitle').textContent = other ? 'Fix details' : (item ? 'Edit item' : 'Add an item');
+  $('#fKind').hidden = other; $('#fTarget').hidden = other;
+  $('#fHint').hidden = !other;
+  if (other) $('#fHint').textContent = 'Fix the name, model, link or notes on ' + (item.ownerName || 'their') + '’s gift idea. It will show “updated by ' + ME.name + '.” Claims stay hidden from them.';
   const v = item ? { url: item.url, title: item.title, kind: item.kind, listed: item.listed, target: item.target, store: item.store, notes: item.notes, image: item.image } : (preset || {});
   for (const [k, val] of Object.entries(v)) { if (k === 'kind') form.kind.value = val || 'self'; else if (form[k] && val != null) form[k].value = val; }
   if (!item && VIEW === 'mine' && FILTER === 'gift' && !(preset && preset.kind)) form.kind.value = 'gift';

@@ -15,6 +15,9 @@ Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.co
   Prices: an hourly cron re-reads each item's own product page (each item about every 11 hours, 4 per run) and writes `prices`
   and `items.best_*`. Alerts email the owner when a price hits their target or drops 10%+, only for users with `users.alerts = 1`
   (the address must be a verified Email Routing destination). A weekly Claude task can add prices from other stores to `prices`.
+  Family can "Watch price" on someone else's gift idea (table `watches`; claiming watches automatically) and get emailed on a
+  10%+ drop or new low, and can "Fix details" (name, link, notes, price) on gift ideas; that sets `items.edited_by`.
+  Once a day (the 00:xx UTC cron run) each user with alerts on gets one email listing new gift ideas others added (`users.last_digest`).
   Add from iPhone: open `https://wishlist.whomemc.com/add?url=<link>` (e.g. from a share-sheet Shortcut). Add `&kind=gift` for a gift idea.
 
 Tech, deals and euchre are public (no login). Picks on the deals site are saved in the visitor's browser. If Cloudflare Access is ever put in front of
