@@ -3,6 +3,8 @@
   "main": "worker.js",
   "compatibility_date": "2026-11-18",
   "observability": { "enabled": true },
+  // Icons and favicons; everything else is handled by worker.js.
+  "assets": { "directory": "./public" },
   // Only reachable on the custom domain, which sits behind Cloudflare Access.
   "workers_dev": false,
   "preview_urls": false,

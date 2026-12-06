@@ -17,7 +17,6 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/robots.txt') return text('User-agent: *\nDisallow: /\n');
     if (url.pathname === '/manifest.webmanifest') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
-    if (url.pathname === '/icon.svg') return new Response(ICON_SVG, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' } });
 
     const auth = { why: '' };
     let me;
@@ -28,7 +27,7 @@ export default {
         ? `You're signed in as <b>${esc(auth.email)}</b>, which isn't on the family list. Ask Michael to add it.`
         : `This family wishlist is private. Sign in with an email that's on the family list.`;
       console.log('denied', auth.why, auth.email || '');
-      return html(page('Not signed in', `<main class="wrap"><h1>🎁 Wishlist</h1><p>${msg}</p><p class="meta">Reason: ${esc(auth.why || 'unknown')}</p></main>`), 403);
+      return html(page('Not signed in', `<main class="wrap"><h1 style="display:flex;align-items:center;gap:10px"><img src="/icon.svg" alt="" width="30" height="30" style="border-radius:8px">Wishlist</h1><p>${msg}</p><p class="meta">Reason: ${esc(auth.why || 'unknown')}</p></main>`), 403);
     }
 
     try {
@@ -247,9 +246,20 @@ function cleanFields(b) {
 const STORES = { 'amazon.': 'Amazon', 'walmart.': 'Walmart', 'target.': 'Target', 'bestbuy.': 'Best Buy', 'apple.': 'Apple', 'costco.': 'Costco',
   'homedepot.': 'Home Depot', 'lowes.': "Lowe's", 'ebay.': 'eBay', 'etsy.': 'Etsy', 'kohls.': "Kohl's", 'academy.': 'Academy', 'rei.': 'REI',
   'bhphotovideo.': 'B&H', 'newegg.': 'Newegg', 'hobbylobby.': 'Hobby Lobby', 'samsclub.': "Sam's Club", 'dickssportinggoods.': "Dick's", 'nike.': 'Nike' };
+function hostBase(u) {
+  try { const h = new URL(u).hostname.replace(/^www\./, ''); return h.split('.').slice(-2, -1)[0] || h; } catch (_) { return ''; }
+}
+function isKnownStore(u) {
+  try {
+    const h = new URL(u).hostname.replace(/^www\./, '');
+    return h === 'store.ui.com' || h === 'ui.com' || Object.keys(STORES).some((k) => h.includes(k));
+  } catch (_) { return false; }
+}
 function storeName(u) {
   try {
     const h = new URL(u).hostname.replace(/^www\./, '');
+    if (h === 'store.ui.com' || h === 'ui.com') return 'Ubiquiti';
+    if (h.endsWith('.myshopify.com')) return h.split('.')[0].replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     for (const k in STORES) if (h.includes(k)) return STORES[k];
     const base = h.split('.').slice(-2, -1)[0] || h;
     return base.charAt(0).toUpperCase() + base.slice(1);
@@ -268,37 +278,87 @@ function decodeEntities(s) {
   return String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&#x27;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/\s+/g, ' ').trim();
 }
+function absUrl(img, base) {
+  img = decodeEntities(String(img || '').trim());
+  if (!img) return '';
+  if (img.startsWith('//')) img = 'https:' + img;
+  try { const u = new URL(img, base); if (u.protocol === 'http:') u.protocol = 'https:'; return u.protocol === 'https:' ? u.href : ''; } catch (_) { return ''; }
+}
+function jsonLdBlocks(h) {
+  const out = [];
+  for (const m of h.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const j = JSON.parse(m[1].trim());
+      (function walk(x) { if (Array.isArray(x)) x.forEach(walk); else if (x && typeof x === 'object') { out.push(x); if (x['@graph']) walk(x['@graph']); } })(j);
+    } catch (_) {}
+  }
+  return out;
+}
+function cleanTitle(title, site, host) {
+  let t = String(title || '').replace(/^Amazon\.com\s*:\s*/i, '');
+  // Drop a trailing " | Store Name" / " - Store Name" when it matches the store or the domain.
+  const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const m = t.match(/^(.*\S)\s+[|\u2013\u2014-]\s+([^|\u2013\u2014]+)$/);
+  if (m && m[1].length > 3 && [norm(site), norm(host)].includes(norm(m[2]))) t = m[1];
+  const names = [site, 'Amazon.com', 'Walmart.com', 'Target', 'Best Buy', 'Ubiquiti Store United States', 'Ubiquiti Store'].filter(Boolean);
+  for (const n of names) {
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    t = t.replace(new RegExp('\\s*[|:\u2013\u2014-]\\s*' + esc + '.*$', 'i'), '');
+  }
+  return t.replace(/[\s|:\u2013\u2014-]+$/, '').trim().slice(0, 300);
+}
 async function previewUrl(raw) {
   const u = String(raw || '').trim();
   if (!/^https?:\/\//i.test(u)) return { error: 'Not a link' };
   const out = { url: u, store: storeName(u), title: '', image: '', price: null };
   try {
-    const ctl = AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined;
+    const ctl = AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined;
     const r = await fetch(u, { headers: { 'user-agent': UA, accept: 'text/html,*/*', 'accept-language': 'en-US,en;q=0.9' }, redirect: 'follow', signal: ctl });
     out.url = r.url || u;
     out.store = storeName(out.url);
-    const h = (await r.text()).slice(0, 800000);
+    const h = (await r.text()).slice(0, 1500000);
     const meta = (name) => {
-      const re = new RegExp(`<meta[^>]+(?:property|name|itemprop)=["']${name}["'][^>]*>`, 'i');
-      const tag = h.match(re);
-      const c = tag && tag[0].match(/content=["']([^"']*)["']/i);
-      return c ? decodeEntities(c[1]) : '';
+      for (const tag of h.match(/<meta\b[^>]*>/gi) || []) {
+        const key = tag.match(/\b(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i);
+        if (!key || key[1].toLowerCase() !== name) continue;
+        const c = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i);
+        if (c && c[1].trim()) return decodeEntities(c[1]);
+      }
+      return '';
     };
-    let title = meta('og:title') || meta('twitter:title');
-    if (!title) { const t = h.match(/id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) || h.match(/<title[^>]*>([\s\S]*?)<\/title>/i); title = t ? decodeEntities(t[1]) : ''; }
+    const ld = jsonLdBlocks(h);
+    const product = ld.find((x) => /product/i.test([].concat(x['@type'] || []).join(' '))) || null;
+    // Prefer the site's own name, unless we already know the store (Amazon, Ubiquiti, ...).
+    const site = meta('og:site_name').replace(/\s+(United States|US|USA)$/i, '');
+    if (!isKnownStore(out.url) && site && site.length <= 40 && !/^(home|shop|store)$/i.test(site)) out.store = site;
+
+    let title = meta('og:title') || meta('twitter:title') || (product && product.name) || '';
+    if (!title) {
+      const t = h.match(/id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) || h.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      title = t ? decodeEntities(t[1]) : '';
+    }
     if (/robot|captcha|access denied|page not found|sorry/i.test(title) || /^[\w.\s'-]{0,20}\.(com|net)$/i.test(title) || title.toLowerCase() === out.store.toLowerCase()) title = '';
-    out.title = title.replace(/^Amazon\.com\s*:\s*/i, '').replace(/\s*[:|–-]\s*(Amazon\.com|Walmart\.com|Target|Best Buy).*$/i, '').slice(0, 300);
-    const img = meta('og:image') || meta('twitter:image') || ((h.match(/"hiRes":"(https:[^"]+)"/) || [])[1] || '') || ((h.match(/id=["']landingImage["'][^>]+src=["'](https:[^"']+)/i) || [])[1] || '');
-    out.image = /^https:/.test(img) ? img : '';
+    const suffix = title.match(/\s[|\u2013\u2014-]\s+([^|\u2013\u2014]{2,40})$/);
+    const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (suffix && !site && !isKnownStore(out.url) && norm(suffix[1]) === norm(hostBase(out.url))) out.store = suffix[1].trim();
+    out.title = cleanTitle(title, out.store, hostBase(out.url));
+
+    const ldImg = (x) => { const i = x && x.image; const f = Array.isArray(i) ? i[0] : i; return typeof f === 'string' ? f : (f && (f.url || f.contentUrl)) || ''; };
+    const cands = [meta('og:image:secure_url'), meta('og:image'), meta('og:image:url'), meta('twitter:image'), meta('twitter:image:src'), ldImg(product),
+      ...ld.map(ldImg), ((h.match(/<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)/i) || [])[1] || ''),
+      ((h.match(/"hiRes":"(https:[^"]+)"/) || [])[1] || ''), ((h.match(/id=["']landingImage["'][^>]+src=["'](https:[^"']+)/i) || [])[1] || '')];
+    for (const c of cands) { const a = absUrl(c, out.url); if (a && !/favicon|logo|sprite|placeholder/i.test(a)) { out.image = a; break; } }
+
     let price = meta('product:price:amount') || meta('og:price:amount') || meta('price');
-    if (!price) {
-      for (const block of h.match(/<script[^>]+application\/ld\+json[^>]*>[\s\S]*?<\/script>/gi) || []) {
-        const mm = block.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/);
-        if (mm) { price = mm[1]; break; }
+    if (!price && product) {
+      for (const o of [].concat(product.offers || [])) {
+        const pr = o && (o.price ?? o.lowPrice ?? (o.priceSpecification && o.priceSpecification.price));
+        if (pr != null) { price = String(pr); break; }
       }
     }
+    if (!price) { const mm = h.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/); if (mm) price = mm[1]; }
     if (!price) { const a = h.match(/class=["']a-offscreen["']>\$([0-9,]+\.[0-9]{2})</); if (a) price = a[1].replace(/,/g, ''); }
-    const n = Number(price);
+    const n = Number(String(price).replace(/[^0-9.]/g, ''));
     if (Number.isFinite(n) && n > 0 && n < 100000) out.price = Math.round(n * 100) / 100;
   } catch (e) { out.fetchError = true; }
   if (!out.title) out.title = titleFromUrl(out.url) || titleFromUrl(u);
@@ -320,13 +380,13 @@ const json = (o, s) => new Response(JSON.stringify(o), { status: s || 200, heade
 const html = (b, s) => new Response(b, { status: s || 200, headers: { 'content-type': 'text/html; charset=utf-8', ...SEC } });
 const text = (b, s) => new Response(b, { status: s || 200, headers: { 'content-type': 'text/plain; charset=utf-8', ...SEC } });
 
-const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#c0392b"/><rect x="12" y="26" width="40" height="28" rx="3" fill="#fff"/><rect x="9" y="18" width="46" height="10" rx="3" fill="#fff"/><rect x="29" y="18" width="6" height="36" fill="#2e8b57"/><path d="M32 18c-6-9-15-6-12 0zM32 18c6-9 15-6 12 0z" fill="#2e8b57"/></svg>`;
-const MANIFEST = JSON.stringify({ name: 'Wishlist', short_name: 'Wishlist', start_url: '/', display: 'standalone', background_color: '#ffffff', theme_color: '#c0392b', icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }] });
+const MANIFEST = JSON.stringify({ name: 'Wishlist', short_name: 'Wishlist', start_url: '/', display: 'standalone', background_color: '#f6f4f1', theme_color: '#f6f4f1',
+  icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: '/icon-512.png', sizes: '512x512', type: 'image/png' }, { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }] });
 
 function page(title, body) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#c0392b"><title>${title}</title>
-<link rel="icon" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.svg"><link rel="manifest" href="/manifest.webmanifest">
+<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#f6f4f1" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#141414" media="(prefers-color-scheme: dark)"><title>${title}</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Wishlist">
 <style>${CSS}</style></head><body>${body}</body></html>`;
 }
@@ -337,7 +397,7 @@ const CSS = `
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
 .wrap{max-width:760px;margin:0 auto;padding:12px 14px calc(90px + env(safe-area-inset-bottom))}
 header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
-.hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:20px;margin:0;flex:1}.hd .who{color:var(--mut);font-size:14px}
+.hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:19px;font-weight:650;letter-spacing:-.01em;margin:0;flex:1}.logo{border-radius:7px;display:block}.hd .who{color:var(--mut);font-size:14px}
 .tabs{max-width:760px;margin:0 auto;display:flex;gap:6px;overflow-x:auto;padding:10px 14px;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}
 .tab{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:999px;padding:7px 14px;font:inherit;font-size:14px;white-space:nowrap;cursor:pointer}
 .tab.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
@@ -369,7 +429,7 @@ h3.sec{font-size:14px;color:var(--mut);text-transform:uppercase;letter-spacing:.
 `;
 
 const APP_HTML = `
-<header><div class="hd"><h1>🎁 Wishlist</h1><span class="who" id="who"></span></div><nav class="tabs" id="tabs"></nav></header>
+<header><div class="hd"><img class="logo" src="/icon.svg" alt="" width="26" height="26"><h1>Wishlist</h1><span class="who" id="who"></span></div><nav class="tabs" id="tabs"></nav></header>
 <main class="wrap" id="main"><p class="empty">Loading…</p></main>
 <button class="fab pri" id="addBtn" hidden>＋ Add</button>
 <div class="toast" id="toast"></div>
@@ -378,7 +438,7 @@ const APP_HTML = `
   <label>Link<input name="url" type="url" inputmode="url" placeholder="Paste a product link" autocomplete="off"></label>
   <div class="pv" id="pv" hidden></div>
   <label>Name<input name="title" placeholder="Fills in from the link"></label>
-  <div class="kind"><label><input type="radio" name="kind" value="self" checked><span>🛒 I'm buying it</span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea</span></label></div>
+  <div class="kind"><label><input type="radio" name="kind" value="self" checked><span>🔒 I'm buying it<br><small>Only you see it</small></span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea<br><small>Family can see and claim it</small></span></label></div>
   <div class="row"><label>Price now<input name="listed" inputmode="decimal" placeholder="$"></label><label>Alert me under<input name="target" inputmode="decimal" placeholder="$ (optional)"></label></div>
   <div class="row"><label>Priority<select name="priority"><option value="1">★★★ Really want</option><option value="2" selected>★★ Want</option><option value="3">★ Nice to have</option></select></label><label>Store<input name="store" placeholder="Auto"></label></div>
   <label>Notes (size, color, model…)<textarea name="notes"></textarea></label>
@@ -416,7 +476,7 @@ async function boot() {
   }
 }
 function tabs() {
-  const t = [['mine', 'My list']].concat(USERS.filter((u) => u.email !== ME.email).map((u) => [u.email, u.name])).concat([['claims', '🎁 My gift shopping']]);
+  const t = [['mine', 'My list']].concat(USERS.filter((u) => u.email !== ME.email).map((u) => [u.email, u.name])).concat([['claims', 'Gift shopping']]);
   $('#tabs').innerHTML = t.map(([k, n]) => '<button class="tab' + (k === VIEW ? ' on' : '') + '" data-v="' + esc(k) + '">' + esc(n) + '</button>').join('');
 }
 $('#tabs').onclick = (e) => { const b = e.target.closest('.tab'); if (!b) return; VIEW = b.dataset.v; history.replaceState(null, '', VIEW === 'mine' ? '/' : '#' + VIEW); tabs(); show(); };
@@ -437,8 +497,9 @@ async function show() {
     let items = j.items;
     let head = '';
     if (j.mine) {
-      head = '<div class="bar">' + [['all', 'All'], ['self', '🛒 Buying'], ['gift', '🎁 Gift ideas']].map(([k, n]) => '<button class="seg tab' + (FILTER === k ? ' on' : '') + '" data-f="' + k + '">' + n + '</button>').join('') + '</div>';
+      head = '<div class="bar">' + [['all', 'All'], ['self', '🔒 Buying'], ['gift', '🎁 Gift ideas']].map(([k, n]) => '<button class="seg tab' + (FILTER === k ? ' on' : '') + '" data-f="' + k + '">' + n + '</button>').join('') + '</div>';
       if (FILTER !== 'all') items = items.filter((i) => i.kind === FILTER);
+      head += '<p class="meta">🔒 Buying items are private to you. 🎁 Gift ideas are shared with the family.</p>';
     } else {
       head = '<p class="meta" style="margin-top:12px">' + esc(name) + '\\'s gift ideas. Claim one so nobody doubles up. ' + esc(name) + ' won\\'t see who claimed what.</p>';
     }
@@ -487,7 +548,7 @@ function card(i) {
   const img = i.image ? ' style="background-image:url(&quot;' + esc(i.image) + '&quot;)"' : '';
   const title = i.url ? '<a href="' + esc(i.url) + '" target="_blank" rel="noopener">' + esc(i.title) + '</a>' : esc(i.title);
   return '<article class="card' + (i.status === 'bought' ? ' bought' : '') + '"><div class="thumb"' + img + '>' + (i.image ? '' : (i.kind === 'gift' ? '🎁' : '🛒')) + '</div><div class="body">' +
-    '<p class="t">' + title + '</p><div class="meta">' + (mine ? '<span class="chip ' + i.kind + '">' + (i.kind === 'gift' ? '🎁 Gift idea' : '🛒 Buying') + '</span>' : '') +
+    '<p class="t">' + title + '</p><div class="meta">' + (mine ? '<span class="chip ' + i.kind + '" title="' + (i.kind === 'gift' ? 'Your family can see this' : 'Only you can see this') + '">' + (i.kind === 'gift' ? '🎁 Gift idea · shared' : '🔒 Buying · private') + '</span>' : '') +
     '<span title="priority">' + stars + '</span>' + (i.store ? '<span>' + esc(i.store) + '</span>' : '') + (i.ownerName ? '<span>for ' + esc(i.ownerName) + '</span>' : '') + '</div>' +
     price + hist + (i.notes ? '<div class="notes">' + esc(i.notes) + '</div>' : '') + acts + '</div></article>';
 }
@@ -513,7 +574,7 @@ $('#main').onclick = async (e) => {
 const form = $('#form'), dlg = $('#dlg');
 function openForm(item, preset) {
   EDIT = item || null;
-  form.reset(); $('#pv').hidden = true;
+  form.reset(); form.image.value = ''; pvFor = ''; $('#pv').hidden = true;
   $('#fTitle').textContent = item ? 'Edit item' : 'Add an item';
   const v = item ? { url: item.url, title: item.title, kind: item.kind, listed: item.listed, target: item.target, priority: item.priority, store: item.store, notes: item.notes, image: item.image } : (preset || {});
   for (const [k, val] of Object.entries(v)) { if (k === 'kind') form.kind.value = val || 'self'; else if (form[k] && val != null) form[k].value = val; }
@@ -529,6 +590,7 @@ async function preview() {
   const u = form.url.value.trim();
   if (!/^https?:\\/\\//.test(u) || u === pvFor) return;
   pvFor = u;
+  if (!EDIT) form.image.value = '';
   const pv = $('#pv'); pv.hidden = false; pv.textContent = 'Looking up the link…';
   try {
     const p = await call('/api/preview', { method: 'POST', body: { url: u } });
