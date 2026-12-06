@@ -247,9 +247,20 @@ function cleanFields(b) {
 const STORES = { 'amazon.': 'Amazon', 'walmart.': 'Walmart', 'target.': 'Target', 'bestbuy.': 'Best Buy', 'apple.': 'Apple', 'costco.': 'Costco',
   'homedepot.': 'Home Depot', 'lowes.': "Lowe's", 'ebay.': 'eBay', 'etsy.': 'Etsy', 'kohls.': "Kohl's", 'academy.': 'Academy', 'rei.': 'REI',
   'bhphotovideo.': 'B&H', 'newegg.': 'Newegg', 'hobbylobby.': 'Hobby Lobby', 'samsclub.': "Sam's Club", 'dickssportinggoods.': "Dick's", 'nike.': 'Nike' };
+function hostBase(u) {
+  try { const h = new URL(u).hostname.replace(/^www\./, ''); return h.split('.').slice(-2, -1)[0] || h; } catch (_) { return ''; }
+}
+function isKnownStore(u) {
+  try {
+    const h = new URL(u).hostname.replace(/^www\./, '');
+    return h === 'store.ui.com' || h === 'ui.com' || Object.keys(STORES).some((k) => h.includes(k));
+  } catch (_) { return false; }
+}
 function storeName(u) {
   try {
     const h = new URL(u).hostname.replace(/^www\./, '');
+    if (h === 'store.ui.com' || h === 'ui.com') return 'Ubiquiti';
+    if (h.endsWith('.myshopify.com')) return h.split('.')[0].replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     for (const k in STORES) if (h.includes(k)) return STORES[k];
     const base = h.split('.').slice(-2, -1)[0] || h;
     return base.charAt(0).toUpperCase() + base.slice(1);
@@ -268,37 +279,87 @@ function decodeEntities(s) {
   return String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&#x27;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/\s+/g, ' ').trim();
 }
+function absUrl(img, base) {
+  img = decodeEntities(String(img || '').trim());
+  if (!img) return '';
+  if (img.startsWith('//')) img = 'https:' + img;
+  try { const u = new URL(img, base); if (u.protocol === 'http:') u.protocol = 'https:'; return u.protocol === 'https:' ? u.href : ''; } catch (_) { return ''; }
+}
+function jsonLdBlocks(h) {
+  const out = [];
+  for (const m of h.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const j = JSON.parse(m[1].trim());
+      (function walk(x) { if (Array.isArray(x)) x.forEach(walk); else if (x && typeof x === 'object') { out.push(x); if (x['@graph']) walk(x['@graph']); } })(j);
+    } catch (_) {}
+  }
+  return out;
+}
+function cleanTitle(title, site, host) {
+  let t = String(title || '').replace(/^Amazon\.com\s*:\s*/i, '');
+  // Drop a trailing " | Store Name" / " - Store Name" when it matches the store or the domain.
+  const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const m = t.match(/^(.*\S)\s+[|\u2013\u2014-]\s+([^|\u2013\u2014]+)$/);
+  if (m && m[1].length > 3 && [norm(site), norm(host)].includes(norm(m[2]))) t = m[1];
+  const names = [site, 'Amazon.com', 'Walmart.com', 'Target', 'Best Buy', 'Ubiquiti Store United States', 'Ubiquiti Store'].filter(Boolean);
+  for (const n of names) {
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    t = t.replace(new RegExp('\\s*[|:\u2013\u2014-]\\s*' + esc + '.*$', 'i'), '');
+  }
+  return t.replace(/[\s|:\u2013\u2014-]+$/, '').trim().slice(0, 300);
+}
 async function previewUrl(raw) {
   const u = String(raw || '').trim();
   if (!/^https?:\/\//i.test(u)) return { error: 'Not a link' };
   const out = { url: u, store: storeName(u), title: '', image: '', price: null };
   try {
-    const ctl = AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined;
+    const ctl = AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined;
     const r = await fetch(u, { headers: { 'user-agent': UA, accept: 'text/html,*/*', 'accept-language': 'en-US,en;q=0.9' }, redirect: 'follow', signal: ctl });
     out.url = r.url || u;
     out.store = storeName(out.url);
-    const h = (await r.text()).slice(0, 800000);
+    const h = (await r.text()).slice(0, 1500000);
     const meta = (name) => {
-      const re = new RegExp(`<meta[^>]+(?:property|name|itemprop)=["']${name}["'][^>]*>`, 'i');
-      const tag = h.match(re);
-      const c = tag && tag[0].match(/content=["']([^"']*)["']/i);
-      return c ? decodeEntities(c[1]) : '';
+      for (const tag of h.match(/<meta\b[^>]*>/gi) || []) {
+        const key = tag.match(/\b(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i);
+        if (!key || key[1].toLowerCase() !== name) continue;
+        const c = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i);
+        if (c && c[1].trim()) return decodeEntities(c[1]);
+      }
+      return '';
     };
-    let title = meta('og:title') || meta('twitter:title');
-    if (!title) { const t = h.match(/id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) || h.match(/<title[^>]*>([\s\S]*?)<\/title>/i); title = t ? decodeEntities(t[1]) : ''; }
+    const ld = jsonLdBlocks(h);
+    const product = ld.find((x) => /product/i.test([].concat(x['@type'] || []).join(' '))) || null;
+    // Prefer the site's own name, unless we already know the store (Amazon, Ubiquiti, ...).
+    const site = meta('og:site_name').replace(/\s+(United States|US|USA)$/i, '');
+    if (!isKnownStore(out.url) && site && site.length <= 40 && !/^(home|shop|store)$/i.test(site)) out.store = site;
+
+    let title = meta('og:title') || meta('twitter:title') || (product && product.name) || '';
+    if (!title) {
+      const t = h.match(/id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) || h.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      title = t ? decodeEntities(t[1]) : '';
+    }
     if (/robot|captcha|access denied|page not found|sorry/i.test(title) || /^[\w.\s'-]{0,20}\.(com|net)$/i.test(title) || title.toLowerCase() === out.store.toLowerCase()) title = '';
-    out.title = title.replace(/^Amazon\.com\s*:\s*/i, '').replace(/\s*[:|–-]\s*(Amazon\.com|Walmart\.com|Target|Best Buy).*$/i, '').slice(0, 300);
-    const img = meta('og:image') || meta('twitter:image') || ((h.match(/"hiRes":"(https:[^"]+)"/) || [])[1] || '') || ((h.match(/id=["']landingImage["'][^>]+src=["'](https:[^"']+)/i) || [])[1] || '');
-    out.image = /^https:/.test(img) ? img : '';
+    const suffix = title.match(/\s[|\u2013\u2014-]\s+([^|\u2013\u2014]{2,40})$/);
+    const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (suffix && !site && !isKnownStore(out.url) && norm(suffix[1]) === norm(hostBase(out.url))) out.store = suffix[1].trim();
+    out.title = cleanTitle(title, out.store, hostBase(out.url));
+
+    const ldImg = (x) => { const i = x && x.image; const f = Array.isArray(i) ? i[0] : i; return typeof f === 'string' ? f : (f && (f.url || f.contentUrl)) || ''; };
+    const cands = [meta('og:image:secure_url'), meta('og:image'), meta('og:image:url'), meta('twitter:image'), meta('twitter:image:src'), ldImg(product),
+      ...ld.map(ldImg), ((h.match(/<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)/i) || [])[1] || ''),
+      ((h.match(/"hiRes":"(https:[^"]+)"/) || [])[1] || ''), ((h.match(/id=["']landingImage["'][^>]+src=["'](https:[^"']+)/i) || [])[1] || '')];
+    for (const c of cands) { const a = absUrl(c, out.url); if (a && !/favicon|logo|sprite|placeholder/i.test(a)) { out.image = a; break; } }
+
     let price = meta('product:price:amount') || meta('og:price:amount') || meta('price');
-    if (!price) {
-      for (const block of h.match(/<script[^>]+application\/ld\+json[^>]*>[\s\S]*?<\/script>/gi) || []) {
-        const mm = block.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/);
-        if (mm) { price = mm[1]; break; }
+    if (!price && product) {
+      for (const o of [].concat(product.offers || [])) {
+        const pr = o && (o.price ?? o.lowPrice ?? (o.priceSpecification && o.priceSpecification.price));
+        if (pr != null) { price = String(pr); break; }
       }
     }
+    if (!price) { const mm = h.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/); if (mm) price = mm[1]; }
     if (!price) { const a = h.match(/class=["']a-offscreen["']>\$([0-9,]+\.[0-9]{2})</); if (a) price = a[1].replace(/,/g, ''); }
-    const n = Number(price);
+    const n = Number(String(price).replace(/[^0-9.]/g, ''));
     if (Number.isFinite(n) && n > 0 && n < 100000) out.price = Math.round(n * 100) / 100;
   } catch (e) { out.fetchError = true; }
   if (!out.title) out.title = titleFromUrl(out.url) || titleFromUrl(u);
@@ -378,7 +439,7 @@ const APP_HTML = `
   <label>Link<input name="url" type="url" inputmode="url" placeholder="Paste a product link" autocomplete="off"></label>
   <div class="pv" id="pv" hidden></div>
   <label>Name<input name="title" placeholder="Fills in from the link"></label>
-  <div class="kind"><label><input type="radio" name="kind" value="self" checked><span>🛒 I'm buying it</span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea</span></label></div>
+  <div class="kind"><label><input type="radio" name="kind" value="self" checked><span>🔒 I'm buying it<br><small>Only you see it</small></span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea<br><small>Family can see and claim it</small></span></label></div>
   <div class="row"><label>Price now<input name="listed" inputmode="decimal" placeholder="$"></label><label>Alert me under<input name="target" inputmode="decimal" placeholder="$ (optional)"></label></div>
   <div class="row"><label>Priority<select name="priority"><option value="1">★★★ Really want</option><option value="2" selected>★★ Want</option><option value="3">★ Nice to have</option></select></label><label>Store<input name="store" placeholder="Auto"></label></div>
   <label>Notes (size, color, model…)<textarea name="notes"></textarea></label>
@@ -437,8 +498,9 @@ async function show() {
     let items = j.items;
     let head = '';
     if (j.mine) {
-      head = '<div class="bar">' + [['all', 'All'], ['self', '🛒 Buying'], ['gift', '🎁 Gift ideas']].map(([k, n]) => '<button class="seg tab' + (FILTER === k ? ' on' : '') + '" data-f="' + k + '">' + n + '</button>').join('') + '</div>';
+      head = '<div class="bar">' + [['all', 'All'], ['self', '🔒 Buying'], ['gift', '🎁 Gift ideas']].map(([k, n]) => '<button class="seg tab' + (FILTER === k ? ' on' : '') + '" data-f="' + k + '">' + n + '</button>').join('') + '</div>';
       if (FILTER !== 'all') items = items.filter((i) => i.kind === FILTER);
+      head += '<p class="meta">🔒 Buying items are private to you. 🎁 Gift ideas are shared with the family.</p>';
     } else {
       head = '<p class="meta" style="margin-top:12px">' + esc(name) + '\\'s gift ideas. Claim one so nobody doubles up. ' + esc(name) + ' won\\'t see who claimed what.</p>';
     }
@@ -487,7 +549,7 @@ function card(i) {
   const img = i.image ? ' style="background-image:url(&quot;' + esc(i.image) + '&quot;)"' : '';
   const title = i.url ? '<a href="' + esc(i.url) + '" target="_blank" rel="noopener">' + esc(i.title) + '</a>' : esc(i.title);
   return '<article class="card' + (i.status === 'bought' ? ' bought' : '') + '"><div class="thumb"' + img + '>' + (i.image ? '' : (i.kind === 'gift' ? '🎁' : '🛒')) + '</div><div class="body">' +
-    '<p class="t">' + title + '</p><div class="meta">' + (mine ? '<span class="chip ' + i.kind + '">' + (i.kind === 'gift' ? '🎁 Gift idea' : '🛒 Buying') + '</span>' : '') +
+    '<p class="t">' + title + '</p><div class="meta">' + (mine ? '<span class="chip ' + i.kind + '" title="' + (i.kind === 'gift' ? 'Your family can see this' : 'Only you can see this') + '">' + (i.kind === 'gift' ? '🎁 Gift idea · shared' : '🔒 Buying · private') + '</span>' : '') +
     '<span title="priority">' + stars + '</span>' + (i.store ? '<span>' + esc(i.store) + '</span>' : '') + (i.ownerName ? '<span>for ' + esc(i.ownerName) + '</span>' : '') + '</div>' +
     price + hist + (i.notes ? '<div class="notes">' + esc(i.notes) + '</div>' : '') + acts + '</div></article>';
 }
@@ -513,7 +575,7 @@ $('#main').onclick = async (e) => {
 const form = $('#form'), dlg = $('#dlg');
 function openForm(item, preset) {
   EDIT = item || null;
-  form.reset(); $('#pv').hidden = true;
+  form.reset(); form.image.value = ''; pvFor = ''; $('#pv').hidden = true;
   $('#fTitle').textContent = item ? 'Edit item' : 'Add an item';
   const v = item ? { url: item.url, title: item.title, kind: item.kind, listed: item.listed, target: item.target, priority: item.priority, store: item.store, notes: item.notes, image: item.image } : (preset || {});
   for (const [k, val] of Object.entries(v)) { if (k === 'kind') form.kind.value = val || 'self'; else if (form[k] && val != null) form[k].value = val; }
@@ -529,6 +591,7 @@ async function preview() {
   const u = form.url.value.trim();
   if (!/^https?:\\/\\//.test(u) || u === pvFor) return;
   pvFor = u;
+  if (!EDIT) form.image.value = '';
   const pv = $('#pv'); pv.hidden = false; pv.textContent = 'Looking up the link…';
   try {
     const p = await call('/api/preview', { method: 'POST', body: { url: u } });
