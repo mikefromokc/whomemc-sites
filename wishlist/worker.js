@@ -17,7 +17,6 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/robots.txt') return text('User-agent: *\nDisallow: /\n');
     if (url.pathname === '/manifest.webmanifest') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
-    if (url.pathname === '/icon.svg') return new Response(ICON_SVG, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' } });
 
     const auth = { why: '' };
     let me;
@@ -28,7 +27,7 @@ export default {
         ? `You're signed in as <b>${esc(auth.email)}</b>, which isn't on the family list. Ask Michael to add it.`
         : `This family wishlist is private. Sign in with an email that's on the family list.`;
       console.log('denied', auth.why, auth.email || '');
-      return html(page('Not signed in', `<main class="wrap"><h1>🎁 Wishlist</h1><p>${msg}</p><p class="meta">Reason: ${esc(auth.why || 'unknown')}</p></main>`), 403);
+      return html(page('Not signed in', `<main class="wrap"><h1 style="display:flex;align-items:center;gap:10px"><img src="/icon.svg" alt="" width="30" height="30" style="border-radius:8px">Wishlist</h1><p>${msg}</p><p class="meta">Reason: ${esc(auth.why || 'unknown')}</p></main>`), 403);
     }
 
     try {
@@ -381,13 +380,13 @@ const json = (o, s) => new Response(JSON.stringify(o), { status: s || 200, heade
 const html = (b, s) => new Response(b, { status: s || 200, headers: { 'content-type': 'text/html; charset=utf-8', ...SEC } });
 const text = (b, s) => new Response(b, { status: s || 200, headers: { 'content-type': 'text/plain; charset=utf-8', ...SEC } });
 
-const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#c0392b"/><rect x="12" y="26" width="40" height="28" rx="3" fill="#fff"/><rect x="9" y="18" width="46" height="10" rx="3" fill="#fff"/><rect x="29" y="18" width="6" height="36" fill="#2e8b57"/><path d="M32 18c-6-9-15-6-12 0zM32 18c6-9 15-6 12 0z" fill="#2e8b57"/></svg>`;
-const MANIFEST = JSON.stringify({ name: 'Wishlist', short_name: 'Wishlist', start_url: '/', display: 'standalone', background_color: '#ffffff', theme_color: '#c0392b', icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }] });
+const MANIFEST = JSON.stringify({ name: 'Wishlist', short_name: 'Wishlist', start_url: '/', display: 'standalone', background_color: '#f6f4f1', theme_color: '#f6f4f1',
+  icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: '/icon-512.png', sizes: '512x512', type: 'image/png' }, { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }] });
 
 function page(title, body) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#c0392b"><title>${title}</title>
-<link rel="icon" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.svg"><link rel="manifest" href="/manifest.webmanifest">
+<meta name="color-scheme" content="light dark"><meta name="theme-color" content="#f6f4f1" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#141414" media="(prefers-color-scheme: dark)"><title>${title}</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Wishlist">
 <style>${CSS}</style></head><body>${body}</body></html>`;
 }
@@ -398,7 +397,7 @@ const CSS = `
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
 .wrap{max-width:760px;margin:0 auto;padding:12px 14px calc(90px + env(safe-area-inset-bottom))}
 header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
-.hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:20px;margin:0;flex:1}.hd .who{color:var(--mut);font-size:14px}
+.hd{max-width:760px;margin:0 auto;padding:10px 14px 0;display:flex;align-items:center;gap:10px}.hd h1{font-size:19px;font-weight:650;letter-spacing:-.01em;margin:0;flex:1}.logo{border-radius:7px;display:block}.hd .who{color:var(--mut);font-size:14px}
 .tabs{max-width:760px;margin:0 auto;display:flex;gap:6px;overflow-x:auto;padding:10px 14px;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}
 .tab{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:999px;padding:7px 14px;font:inherit;font-size:14px;white-space:nowrap;cursor:pointer}
 .tab.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
@@ -430,7 +429,7 @@ h3.sec{font-size:14px;color:var(--mut);text-transform:uppercase;letter-spacing:.
 `;
 
 const APP_HTML = `
-<header><div class="hd"><h1>🎁 Wishlist</h1><span class="who" id="who"></span></div><nav class="tabs" id="tabs"></nav></header>
+<header><div class="hd"><img class="logo" src="/icon.svg" alt="" width="26" height="26"><h1>Wishlist</h1><span class="who" id="who"></span></div><nav class="tabs" id="tabs"></nav></header>
 <main class="wrap" id="main"><p class="empty">Loading…</p></main>
 <button class="fab pri" id="addBtn" hidden>＋ Add</button>
 <div class="toast" id="toast"></div>
@@ -477,7 +476,7 @@ async function boot() {
   }
 }
 function tabs() {
-  const t = [['mine', 'My list']].concat(USERS.filter((u) => u.email !== ME.email).map((u) => [u.email, u.name])).concat([['claims', '🎁 My gift shopping']]);
+  const t = [['mine', 'My list']].concat(USERS.filter((u) => u.email !== ME.email).map((u) => [u.email, u.name])).concat([['claims', 'Gift shopping']]);
   $('#tabs').innerHTML = t.map(([k, n]) => '<button class="tab' + (k === VIEW ? ' on' : '') + '" data-v="' + esc(k) + '">' + esc(n) + '</button>').join('');
 }
 $('#tabs').onclick = (e) => { const b = e.target.closest('.tab'); if (!b) return; VIEW = b.dataset.v; history.replaceState(null, '', VIEW === 'mine' ? '/' : '#' + VIEW); tabs(); show(); };
