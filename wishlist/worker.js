@@ -19,10 +19,16 @@ export default {
     if (url.pathname === '/manifest.webmanifest') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
     if (url.pathname === '/icon.svg') return new Response(ICON_SVG, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' } });
 
+    const auth = { why: '' };
     let me;
-    try { me = await whoAmI(request, env, url); } catch (e) { console.log('auth error', e && e.message); }
+    try { me = await whoAmI(request, env, url, auth); } catch (e) { auth.why = 'error: ' + (e && e.message); console.log('auth error', e && e.stack); }
     if (!me) {
-      return html(page('Not signed in', `<main class="wrap"><h1>🎁 Wishlist</h1><p>This family wishlist is private. Sign in with an email that's on the family list.</p></main>`), 403);
+      const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      const msg = auth.email
+        ? `You're signed in as <b>${esc(auth.email)}</b>, which isn't on the family list. Ask Michael to add it.`
+        : `This family wishlist is private. Sign in with an email that's on the family list.`;
+      console.log('denied', auth.why, auth.email || '');
+      return html(page('Not signed in', `<main class="wrap"><h1>🎁 Wishlist</h1><p>${msg}</p><p class="meta">Reason: ${esc(auth.why || 'unknown')}</p></main>`), 403);
     }
 
     try {
@@ -37,20 +43,23 @@ export default {
 };
 
 // ---------- auth ----------
-async function whoAmI(request, env, url) {
+async function whoAmI(request, env, url, auth) {
   let email = '';
   if (env.DEV_EMAIL) { // only ever set in a local .dev.vars file, never in the dashboard
     email = env.DEV_EMAIL;
   } else {
-    if (!env.ACCESS_TEAM || !env.ACCESS_AUD) return null; // not configured yet: refuse everyone
+    if (!env.ACCESS_TEAM || !env.ACCESS_AUD) { auth.why = 'access-not-configured'; return null; }
     const token = request.headers.get('Cf-Access-Jwt-Assertion') || cookie(request, 'CF_Authorization');
-    const claims = token && (await verifyAccessJwt(token, env));
+    if (!token) { auth.why = 'no-access-token'; return null; }
+    const claims = await verifyAccessJwt(token, env, auth);
     if (!claims) return null;
     email = claims.email || '';
+    if (!email) { auth.why = 'token-has-no-email'; return null; }
   }
   email = String(email).trim().toLowerCase();
-  if (!email) return null;
+  auth.email = email;
   const row = await env.DB.prepare('SELECT email, name FROM users WHERE email = ?').bind(email).first();
+  if (!row) auth.why = 'email-not-on-list';
   return row || null;
 }
 
@@ -67,20 +76,22 @@ function b64url(s) {
   while (s.length % 4) s += '=';
   return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 }
-async function verifyAccessJwt(token, env) {
+async function verifyAccessJwt(token, env, auth) {
   const parts = token.split('.');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) { auth.why = 'token-malformed'; return null; }
   const header = JSON.parse(new TextDecoder().decode(b64url(parts[0])));
   const claims = JSON.parse(new TextDecoder().decode(b64url(parts[1])));
-  const jwk = (await accessKeys(env.ACCESS_TEAM)).find((k) => k.kid === header.kid);
-  if (!jwk || header.alg !== 'RS256') return null;
-  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const keys = await accessKeys(env.ACCESS_TEAM);
+  const jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) { auth.why = 'signing-key-not-found (' + keys.length + ' keys)'; return null; }
+  const { kty, n, e } = jwk; // import only the RSA fields; extra JWK fields can make importKey fail
+  const key = await crypto.subtle.importKey('jwk', { kty, n, e, alg: 'RS256', ext: true }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
   const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64url(parts[2]), new TextEncoder().encode(parts[0] + '.' + parts[1]));
-  if (!ok) return null;
+  if (!ok) { auth.why = 'bad-signature'; return null; }
   const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!aud.includes(env.ACCESS_AUD)) return null;
-  if (claims.exp && claims.exp * 1000 < Date.now()) return null;
-  if (claims.iss && claims.iss !== `https://${env.ACCESS_TEAM}.cloudflareaccess.com`) return null;
+  if (!aud.includes(env.ACCESS_AUD)) { auth.why = 'wrong-audience'; return null; }
+  if (claims.exp && claims.exp * 1000 < Date.now()) { auth.why = 'token-expired'; return null; }
+  if (claims.iss && claims.iss.replace(/\/$/, '') !== `https://${env.ACCESS_TEAM}.cloudflareaccess.com`) { auth.why = 'wrong-issuer: ' + claims.iss; return null; }
   return claims;
 }
 
