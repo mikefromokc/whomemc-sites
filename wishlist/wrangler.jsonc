@@ -18,6 +18,9 @@
   // Application Audience tag. Neither is a secret.
   "vars": {
     "ACCESS_TEAM": "morning-cake-5ab0",
-    "ACCESS_AUD": "c507fec1442bd339ef29c31771c52f404c967b57ad2bf8430003acfab7cf5785"
+    "ACCESS_AUD": "c507fec1442bd339ef29c31771c52f404c967b57ad2bf8430003acfab7cf5785",
+    // Family admin page: the account and the "Wishlist" Access policy it edits. CF_API_TOKEN is a dashboard secret.
+    "CF_ACCOUNT_ID": "8ef10d95fb33d3779cb01561cb832c7e",
+    "ACCESS_POLICY_ID": "f083af16-8a2b-4649-83aa-bdb5d7c90b23"
   }
 }

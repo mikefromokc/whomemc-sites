@@ -70,7 +70,7 @@ async function whoAmI(request, env, url, auth) {
   }
   email = String(email).trim().toLowerCase();
   auth.email = email;
-  const row = await env.DB.prepare('SELECT email, name FROM users WHERE email = ?').bind(email).first();
+  const row = await env.DB.prepare('SELECT email, name, admin FROM users WHERE email = ?').bind(email).first();
   if (!row) auth.why = 'email-not-on-list';
   return row || null;
 }
@@ -119,7 +119,12 @@ async function api(request, env, url, me) {
 
   if (path === '/api/me' && m === 'GET') {
     const users = (await db.prepare('SELECT email, name FROM users ORDER BY created_at, name').all()).results;
-    return json({ me, users });
+    return json({ me: { email: me.email, name: me.name, admin: !!me.admin }, users });
+  }
+
+  if (path.startsWith('/api/admin/')) {
+    if (!me.admin) return json({ error: 'Only the family admin can do this.' }, 403);
+    return await adminApi(request, env, path, m, me);
   }
 
   if (path === '/api/check' && m === 'POST') {
@@ -523,6 +528,139 @@ async function previewUrl(raw) {
   return out;
 }
 
+// ---------- family admin ----------
+// Adding someone = a row in `users` (their list + who's allowed in) + their email in the Access policy (so they can sign in)
+// + an Email Routing destination address (so alert emails can reach them; they tap a verification link once).
+// The Cloudflare parts need the CF_API_TOKEN secret (Access: Policies Write + Email Routing Addresses Write).
+async function cfApi(env, method, path, body) {
+  if (!env.CF_API_TOKEN) throw new Error('not-configured');
+  const r = await fetch('https://api.cloudflare.com/client/v4' + path, {
+    method, headers: { authorization: 'Bearer ' + env.CF_API_TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.success === false) throw new Error((j.errors && j.errors[0] && j.errors[0].message) || ('HTTP ' + r.status));
+  return j.result;
+}
+async function accessEmails(env) {
+  const pol = await cfApi(env, 'GET', `/accounts/${env.CF_ACCOUNT_ID}/access/policies/${env.ACCESS_POLICY_ID}`);
+  return { pol, emails: (pol.include || []).filter((r) => r.email && r.email.email).map((r) => r.email.email.toLowerCase()) };
+}
+async function setAccess(env, email, allow) {
+  const { pol, emails } = await accessEmails(env);
+  const has = emails.includes(email);
+  if (has === allow) return allow ? 'already allowed' : 'already removed';
+  const include = allow ? [...(pol.include || []), { email: { email } }]
+    : (pol.include || []).filter((r) => !(r.email && String(r.email.email).toLowerCase() === email));
+  if (!include.length) throw new Error('refusing to leave the sign-in policy empty');
+  // PUT replaces the whole policy, so carry every other setting over unchanged.
+  const body = { name: pol.name, decision: pol.decision, include, exclude: pol.exclude || [], require: pol.require || [] };
+  for (const k of ['session_duration', 'approval_required', 'approval_groups', 'isolation_required', 'purpose_justification_required',
+    'purpose_justification_prompt', 'mfa_config', 'connection_rules']) if (pol[k] !== undefined && pol[k] !== null) body[k] = pol[k];
+  await cfApi(env, 'PUT', `/accounts/${env.CF_ACCOUNT_ID}/access/policies/${env.ACCESS_POLICY_ID}`, body);
+  return allow ? 'allowed' : 'removed';
+}
+async function emailAddresses(env) {
+  const list = await cfApi(env, 'GET', `/accounts/${env.CF_ACCOUNT_ID}/email/routing/addresses?per_page=50`);
+  return list || [];
+}
+async function addEmailAddress(env, email) {
+  const list = await emailAddresses(env);
+  const found = list.find((a) => String(a.email).toLowerCase() === email);
+  if (found) return found.verified ? 'verified' : 'waiting for verification';
+  await cfApi(env, 'POST', `/accounts/${env.CF_ACCOUNT_ID}/email/routing/addresses`, { email });
+  return 'verification email sent';
+}
+
+async function adminApi(request, env, path, m, me) {
+  const db = env.DB;
+  const configured = !!(env.CF_API_TOKEN && env.CF_ACCOUNT_ID && env.ACCESS_POLICY_ID);
+  const cleanEmail = (e) => String(e || '').trim().toLowerCase();
+  const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) && e.length <= 200;
+
+  if (path === '/api/admin/people' && m === 'GET') {
+    const people = (await db.prepare(`SELECT u.email, u.name, u.alerts, u.admin, u.created_at,
+        (SELECT COUNT(*) FROM items i WHERE i.owner = u.email AND i.status != 'archived') AS items
+        FROM users u ORDER BY u.created_at, u.name`).all()).results;
+    let access = null, addresses = null, error = null;
+    if (configured) {
+      try { access = (await accessEmails(env)).emails; } catch (e) { error = 'Sign-in policy: ' + e.message; }
+      try { addresses = await emailAddresses(env); } catch (e) { error = (error ? error + ' · ' : '') + 'Email addresses: ' + e.message; }
+    }
+    for (const p of people) {
+      p.canSignIn = access ? access.includes(p.email) : null;
+      const a = addresses && addresses.find((x) => String(x.email).toLowerCase() === p.email);
+      p.emailStatus = !addresses ? null : !a ? 'not added' : a.verified ? 'verified' : 'waiting';
+      p.me = p.email === me.email;
+    }
+    return json({ people, configured, error });
+  }
+
+  if (path === '/api/admin/people' && m === 'POST') {
+    const b = await readJson(request);
+    const email = cleanEmail(b.email), name = String(b.name || '').trim().slice(0, 40);
+    if (!validEmail(email)) return json({ error: 'That doesn’t look like an email address.' }, 400);
+    if (!name) return json({ error: 'Give them a name (it’s their tab name).' }, 400);
+    const exists = await db.prepare('SELECT 1 FROM users WHERE email = ?').bind(email).first();
+    if (exists) return json({ error: 'That email is already on the family list.' }, 409);
+    await db.prepare("INSERT INTO users (email, name, alerts, last_digest) VALUES (?, ?, ?, datetime('now'))").bind(email, name, b.alerts === false ? 0 : 1).run();
+    const steps = { list: 'added' };
+    if (configured) {
+      try { steps.signIn = await setAccess(env, email, true); } catch (e) { steps.signIn = 'failed: ' + e.message; }
+      if (b.alerts !== false) { try { steps.email = await addEmailAddress(env, email); } catch (e) { steps.email = 'failed: ' + e.message; } }
+    } else { steps.signIn = 'not connected'; }
+    return json({ ok: true, steps });
+  }
+
+  const pm = path.match(/^\/api\/admin\/people\/([^/]+)(\/resend)?$/);
+  if (pm) {
+    const email = cleanEmail(decodeURIComponent(pm[1]));
+    const person = await db.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
+    if (!person) return json({ error: 'Not found' }, 404);
+
+    if (pm[2] === '/resend' && m === 'POST') {
+      if (!configured) return json({ error: 'Connect Cloudflare first (see the setup box).' }, 400);
+      const list = await emailAddresses(env);
+      const a = list.find((x) => String(x.email).toLowerCase() === email);
+      if (a && a.verified) return json({ ok: true, status: 'already verified' });
+      if (a) await cfApi(env, 'DELETE', `/accounts/${env.CF_ACCOUNT_ID}/email/routing/addresses/${a.id || a.tag}`);
+      await cfApi(env, 'POST', `/accounts/${env.CF_ACCOUNT_ID}/email/routing/addresses`, { email });
+      return json({ ok: true, status: 'verification email sent' });
+    }
+
+    if (m === 'PATCH') {
+      const b = await readJson(request);
+      const sets = [], vals = [], steps = {};
+      if ('name' in b) { const n = String(b.name || '').trim().slice(0, 40); if (!n) return json({ error: 'Name can’t be empty.' }, 400); sets.push('name = ?'); vals.push(n); }
+      if ('admin' in b) { if (person.email === me.email && !b.admin) return json({ error: 'You can’t remove your own admin access.' }, 400); sets.push('admin = ?'); vals.push(b.admin ? 1 : 0); }
+      if ('alerts' in b) {
+        sets.push('alerts = ?'); vals.push(b.alerts ? 1 : 0);
+        if (b.alerts && configured) { try { steps.email = await addEmailAddress(env, email); } catch (e) { steps.email = 'failed: ' + e.message; } }
+      }
+      if ('signIn' in b) {
+        if (person.email === me.email && !b.signIn) return json({ error: 'You can’t remove your own sign-in.' }, 400);
+        if (!configured) return json({ error: 'Connect Cloudflare first (see the setup box).' }, 400);
+        try { steps.signIn = await setAccess(env, email, !!b.signIn); } catch (e) { steps.signIn = 'failed: ' + e.message; }
+      }
+      if (sets.length) await db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE email = ?`).bind(...vals, email).run();
+      return json({ ok: true, steps });
+    }
+
+    if (m === 'DELETE') {
+      if (person.email === me.email) return json({ error: 'You can’t remove yourself.' }, 400);
+      const steps = {};
+      if (configured) { try { steps.signIn = await setAccess(env, email, false); } catch (e) { steps.signIn = 'failed: ' + e.message; } }
+      // Their items stay in the database (hidden); adding the same email back brings their list back.
+      await db.batch([
+        db.prepare('DELETE FROM claims WHERE claimer = ?').bind(email),
+        db.prepare('DELETE FROM watches WHERE email = ?').bind(email),
+        db.prepare('DELETE FROM users WHERE email = ?').bind(email),
+      ]);
+      return json({ ok: true, steps });
+    }
+  }
+  return json({ error: 'Not found' }, 404);
+}
+
 // ---------- price checks + email alerts ----------
 async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RUN, force = false } = {}) {
   const db = env.DB;
@@ -790,7 +928,7 @@ async function boot() {
   }
 }
 function tabs() {
-  const t = [['mine', 'My list']].concat(USERS.filter((u) => u.email !== ME.email).map((u) => [u.email, u.name])).concat([['claims', 'Gift shopping']]);
+  const t = [['mine', 'My list']].concat(USERS.filter((u) => u.email !== ME.email).map((u) => [u.email, u.name])).concat([['claims', 'Gift shopping']]).concat(ME.admin ? [['admin', 'Family']] : []);
   $('#tabs').innerHTML = t.map(([k, n]) => '<button class="tab' + (k === VIEW ? ' on' : '') + '" data-v="' + esc(k) + '">' + esc(n) + '</button>').join('');
 }
 $('#tabs').onclick = (e) => { const b = e.target.closest('.tab'); if (!b) return; VIEW = b.dataset.v; history.replaceState(null, '', VIEW === 'mine' ? '/' : '#' + VIEW); tabs(); show(); };
@@ -798,6 +936,8 @@ $('#tabs').onclick = (e) => { const b = e.target.closest('.tab'); if (!b) return
 async function show() {
   const main = $('#main');
   try {
+    $('#addBtn').hidden = VIEW === 'admin';
+    if (VIEW === 'admin') return showAdmin();
     if (VIEW === 'claims') {
       const j = await call('/api/claims');
       main.innerHTML = '<p class="meta" style="margin-top:12px">Gifts you\\'ve claimed for others. They can\\'t see this.</p>' +
@@ -951,9 +1091,75 @@ $('#themeClose').onclick = () => $('#themeDlg').close();
 $('#themes').onclick = (e) => { const b = e.target.closest('button[data-t]'); if (b) applyTheme(b.dataset.t); };
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (currentTheme() === 'system') applyTheme('system'); });
 
+// ---------- Family (admin) ----------
+async function showAdmin() {
+  const main = $('#main');
+  const j = await call('/api/admin/people');
+  const badge = (ok, yes, no, wait) => ok === null || ok === undefined ? '' : '<span class="chip ' + (ok === true ? 'self' : ok === 'wait' ? '' : 'gift') + '">' + (ok === true ? yes : ok === 'wait' ? wait : no) + '</span>';
+  const setup = j.configured ? '' :
+    '<div class="card" style="display:block"><p class="t">Connect Cloudflare (one time)</p><div class="notes">' +
+    'Until this is set up, adding someone here creates their list, but you still have to add their email to the Wishlist sign-in policy in Cloudflare yourself.</div>' +
+    '<ol class="notes" style="padding-left:20px;margin:8px 0">' +
+    '<li>In Cloudflare, open <b>My Profile → API Tokens → Create Token → Custom token</b>.</li>' +
+    '<li>Name it “Wishlist admin”. Add two permissions, both under <b>Account</b>: <b>Access: Policies — Edit</b> and <b>Email Routing Addresses — Edit</b>. Limit it to your account.</li>' +
+    '<li>Create it and copy the token.</li>' +
+    '<li>Open <b>Workers → wishlist → Settings → Variables and Secrets</b>, add a <b>Secret</b> named <b>CF_API_TOKEN</b>, paste the token, and deploy.</li></ol>' +
+    '<div class="meta">Then reload this page.</div></div>';
+  const rows = j.people.map((p) => {
+    const sign = p.canSignIn === null ? null : p.canSignIn;
+    const mail = !p.alerts ? null : p.emailStatus === 'verified' ? true : p.emailStatus === 'waiting' ? 'wait' : p.emailStatus === null ? null : false;
+    return '<article class="card" style="display:block"><div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">' +
+      '<p class="t" style="margin:0">' + esc(p.name) + (p.me ? ' <span class="meta" style="display:inline">(you)</span>' : '') + '</p>' +
+      (p.admin ? '<span class="chip">Admin</span>' : '') + '</div>' +
+      '<div class="meta">' + esc(p.email) + ' · ' + p.items + ' item' + (p.items === 1 ? '' : 's') + '</div>' +
+      '<div class="meta" style="margin-top:6px">' + badge(sign, '✓ Can sign in', '✗ Can’t sign in yet') +
+        (p.alerts ? badge(mail, '✓ Email alerts', '✗ Alerts email not added', '… Waiting for them to verify email') : '<span class="chip">Email alerts off</span>') + '</div>' +
+      '<div class="acts slim">' +
+        '<button data-ad="rename" data-e="' + esc(p.email) + '" data-n="' + esc(p.name) + '">Rename</button>' +
+        '<button data-ad="' + (p.alerts ? 'alertsOff' : 'alertsOn') + '" data-e="' + esc(p.email) + '">' + (p.alerts ? 'Turn alerts off' : 'Turn alerts on') + '</button>' +
+        (mail === 'wait' || mail === false ? '<button data-ad="resend" data-e="' + esc(p.email) + '">Resend verification</button>' : '') +
+        (sign === false && !p.me ? '<button data-ad="allow" data-e="' + esc(p.email) + '">Let them sign in</button>' : '') +
+        (!p.me ? '<button data-ad="' + (p.admin ? 'unadmin' : 'admin') + '" data-e="' + esc(p.email) + '">' + (p.admin ? 'Remove admin' : 'Make admin') + '</button>' : '') +
+        (!p.me ? '<button data-ad="remove" data-e="' + esc(p.email) + '" data-n="' + esc(p.name) + '">Remove</button>' : '') +
+      '</div></article>';
+  }).join('');
+  main.innerHTML = '<h3 class="sec">Add someone</h3>' +
+    '<form class="card" id="addPerson" style="display:grid;gap:8px"><div class="row"><label>Name<input name="name" placeholder="Grandma" autocomplete="off"></label>' +
+    '<label>Email<input name="email" type="email" inputmode="email" placeholder="name@example.com" autocomplete="off"></label></div>' +
+    '<label style="display:flex;gap:8px;align-items:center;color:var(--fg)"><input type="checkbox" name="alerts" checked style="width:auto"> Send them price alert emails</label>' +
+    '<div class="foot"><button class="pri">Add to the family</button></div>' +
+    '<div class="meta">They sign in at wishlist.whomemc.com with this email and a one-time code. They’ll get one email from Cloudflare to verify alerts.</div></form>' +
+    setup + (j.error ? '<p class="meta" style="color:var(--acc)">' + esc(j.error) + '</p>' : '') +
+    '<h3 class="sec">Family</h3>' + rows;
+  $('#addPerson').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector('button.pri'); btn.disabled = true;
+    try {
+      const r = await call('/api/admin/people', { method: 'POST', body: { name: f.name.value, email: f.email.value, alerts: f.alerts.checked } });
+      toast('Added. Sign-in: ' + (r.steps.signIn || '-') + (r.steps.email ? ' · Email: ' + r.steps.email : ''));
+      await refreshUsers(); showAdmin();
+    } catch (err) { toast(err.message); btn.disabled = false; }
+  };
+}
+async function refreshUsers() { const j = await call('/api/me'); ME = j.me; USERS = j.users; tabs(); }
+async function adminAction(b) {
+  const e = b.dataset.e, a = b.dataset.ad, url = '/api/admin/people/' + encodeURIComponent(e);
+  if (a === 'rename') { const n = prompt('New name for ' + b.dataset.n, b.dataset.n); if (!n) return; await call(url, { method: 'PATCH', body: { name: n } }); toast('Renamed'); await refreshUsers(); }
+  if (a === 'alertsOn' || a === 'alertsOff') { const r = await call(url, { method: 'PATCH', body: { alerts: a === 'alertsOn' } }); toast(a === 'alertsOn' ? 'Alerts on' + (r.steps.email ? ' · ' + r.steps.email : '') : 'Alerts off'); }
+  if (a === 'resend') { const r = await call(url + '/resend', { method: 'POST' }); toast(r.status); }
+  if (a === 'allow') { const r = await call(url, { method: 'PATCH', body: { signIn: true } }); toast('Sign-in: ' + r.steps.signIn); }
+  if (a === 'admin' || a === 'unadmin') { await call(url, { method: 'PATCH', body: { admin: a === 'admin' } }); toast(a === 'admin' ? 'Now an admin' : 'Admin removed'); }
+  if (a === 'remove') {
+    if (!confirm('Remove ' + b.dataset.n + '? They won’t be able to sign in and their tab disappears. Their items are kept, so adding the same email later brings their list back.')) return;
+    const r = await call(url, { method: 'DELETE' }); toast('Removed' + (r.steps.signIn ? ' · sign-in ' + r.steps.signIn : '')); await refreshUsers();
+  }
+}
+
 let CACHE = {};
 $('#main').onclick = async (e) => {
   const f = e.target.closest('[data-f]'); if (f) { FILTER = f.dataset.f; return show(); }
+  const ad = e.target.closest('button[data-ad]');
+  if (ad) { ad.disabled = true; try { await adminAction(ad); } catch (err) { toast(err.message); } return show(); }
   if (e.target.id === 'checkNow') {
     e.target.disabled = true; e.target.textContent = 'Checking…';
     try { const r = await call('/api/check', { method: 'POST' }); toast('Checked ' + r.checked + ' item' + (r.checked === 1 ? '' : 's') + (r.alerts ? ' · ' + r.alerts + ' alert email sent' : '')); }
