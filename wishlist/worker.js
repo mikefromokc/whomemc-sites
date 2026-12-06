@@ -382,7 +382,62 @@ function cleanTitle(title, site, host) {
     const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     t = t.replace(new RegExp('\\s*[|:\u2013\u2014-]\\s*' + esc + '.*$', 'i'), '');
   }
+  // Many stores append " | Category" (e.g. "Evolution Polo Shirt | Men's Polo Shirts"): keep the product part.
+  const parts = t.split(/\s+\|\s+/);
+  if (parts.length > 1 && parts[0].length >= 8) t = parts[0];
   return t.replace(/[\s|:\u2013\u2014-]+$/, '').trim().slice(0, 300);
+}
+function collectOffers(ld) {
+  const out = [];
+  const add = (o, base) => {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) { o.forEach((x) => add(x, base)); return; }
+    if (o.offers) { add(o.offers, { ...base, ...o }); }
+    const pr = o.price ?? (o.priceSpecification && (Array.isArray(o.priceSpecification) ? o.priceSpecification[0] : o.priceSpecification).price);
+    const n = Number(String(pr ?? '').replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(n) && n > 0 && !/AggregateOffer/i.test(o['@type'] || '')) {
+      out.push({ price: Math.round(n * 100) / 100, sku: String(o.sku || base.sku || ''), url: String(o.url || base.url || ''),
+        color: String(base.color || o.color || ''), size: String(base.size || o.size || ''), avail: String(o.availability || '') });
+    }
+  };
+  for (const x of ld) {
+    const t = [].concat(x['@type'] || []).join(' ');
+    if (!/product/i.test(t)) continue;
+    if (x.offers) add(x.offers, { sku: x.sku, url: x.url, color: x.color, size: x.size });
+    for (const v of [].concat(x.hasVariant || [])) add(v.offers || [], { sku: v.sku, url: v.url, color: v.color, size: v.size });
+  }
+  return out;
+}
+function modePrice(list) {
+  if (!list.length) return null;
+  const count = new Map();
+  for (const p of list) count.set(p, (count.get(p) || 0) + 1);
+  let best = null, bc = 0;
+  for (const [p, c] of count) if (c > bc || (c === bc && p > best)) { best = p; bc = c; } // ties: the higher (regular) price
+  return best;
+}
+function pickOffer(offers, pageUrl, origUrl) {
+  if (!offers.length) return null;
+  const distinct = [...new Set(offers.map((o) => o.price))];
+  if (distinct.length === 1) return { price: distinct[0], why: 'product data' };
+  // Match the exact variant from the link: skuId / sku / variant / variantId, then color (+ size).
+  const params = new URLSearchParams();
+  for (const u of [origUrl, pageUrl]) { try { new URL(u).searchParams.forEach((v, k) => params.set(k.toLowerCase(), v)); } catch (_) {} }
+  const ids = ['skuid', 'sku', 'variant', 'variantid', 'pid', 'th'].map((k) => params.get(k)).filter(Boolean);
+  for (const id of ids) {
+    const m = offers.find((o) => o.sku === id || (o.url && o.url.includes(id)));
+    if (m) return { price: m.price, why: 'exact variant' };
+  }
+  const color = params.get('color'), size = params.get('sz') || params.get('size');
+  if (color) {
+    const lc = color.toLowerCase();
+    const byColor = offers.filter((o) => o.color.toLowerCase() === lc || (o.url && o.url.toLowerCase().includes('color=' + lc)));
+    if (byColor.length) {
+      const bySize = size ? byColor.filter((o) => o.size.toLowerCase() === size.toLowerCase()) : [];
+      return { price: (bySize[0] || byColor[0]).price, why: 'matching color' };
+    }
+  }
+  return { price: modePrice(offers.map((o) => o.price)), why: 'most common of ' + offers.length + ' offers' };
 }
 async function previewUrl(raw) {
   const u = String(raw || '').trim();
@@ -426,17 +481,25 @@ async function previewUrl(raw) {
       ((h.match(/"hiRes":"(https:[^"]+)"/) || [])[1] || ''), ((h.match(/id=["']landingImage["'][^>]+src=["'](https:[^"']+)/i) || [])[1] || '')];
     for (const c of cands) { const a = absUrl(c, out.url); if (a && !/favicon|logo|sprite|placeholder/i.test(a)) { out.image = a; break; } }
 
-    let price = meta('product:price:amount') || meta('og:price:amount') || meta('price');
-    if (!price && product) {
-      for (const o of [].concat(product.offers || [])) {
-        const pr = o && (o.price ?? o.lowPrice ?? (o.priceSpecification && o.priceSpecification.price));
-        if (pr != null) { price = String(pr); break; }
-      }
+    // Price, most specific first: page meta tag → the offer for the exact variant in the link → a single offer →
+    // the most common offer price (not the first: product data often lists sale prices for other colors/sizes).
+    const num = (v) => { const n = Number(String(v ?? '').replace(/[^0-9.]/g, '')); return Number.isFinite(n) && n > 0 && n < 100000 ? Math.round(n * 100) / 100 : null; };
+    let price = null, source = '';
+    const metaPrice = num(meta('product:price:amount') || meta('og:price:amount') || meta('price'));
+    if (metaPrice) { price = metaPrice; source = 'meta'; }
+    if (!price) {
+      const offers = collectOffers(ld);
+      const pick = pickOffer(offers, out.url, u);
+      if (pick) { price = pick.price; source = pick.why; }
+      out.candidates = offers.slice(0, 12).map((o) => ({ p: o.price, sku: o.sku || undefined, c: o.color || undefined, s: o.size || undefined }));
     }
-    if (!price) { const mm = h.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/); if (mm) price = mm[1]; }
-    if (!price) { const a = h.match(/class=["']a-offscreen["']>\$([0-9,]+\.[0-9]{2})</); if (a) price = a[1].replace(/,/g, ''); }
-    const n = Number(String(price).replace(/[^0-9.]/g, ''));
-    if (Number.isFinite(n) && n > 0 && n < 100000) out.price = Math.round(n * 100) / 100;
+    if (!price) {
+      const hits = [...h.matchAll(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/g)].slice(0, 300).map((m) => num(m[1])).filter(Boolean);
+      const md = modePrice(hits);
+      if (md) { price = md; source = hits.length > 1 ? 'page data (most common of ' + hits.length + ')' : 'page data'; }
+    }
+    if (!price) { const a = h.match(/class=["']a-offscreen["']>\$([0-9,]+\.[0-9]{2})</); if (a) { price = num(a[1]); source = 'amazon price block'; } }
+    if (price) { out.price = price; out.priceSource = source; }
   } catch (e) { out.fetchError = true; }
   if (!out.title) out.title = titleFromUrl(out.url) || titleFromUrl(u);
   return out;
@@ -469,7 +532,7 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
     // Keep history small: record when the price changed or the last record is older than ~20 hours.
     const stale = !last || (Date.now() - Date.parse(last.checked_at.replace(' ', 'T') + 'Z')) > 20 * 3600e3;
     if (!last || last.price !== price || stale) {
-      await db.prepare('INSERT INTO prices (item_id, price, store, url, note) VALUES (?, ?, ?, ?, ?)').bind(it.id, price, store, it.url, 'auto check').run();
+      await db.prepare('INSERT INTO prices (item_id, price, store, url, note) VALUES (?, ?, ?, ?, ?)').bind(it.id, price, store, it.url, 'auto check' + (p.priceSource ? ': ' + p.priceSource : '')).run();
     }
     // Best price = today's store price, unless another store was cheaper within the last 7 days.
     const other = await db.prepare(`SELECT price, store, url FROM prices WHERE item_id = ? AND checked_at > datetime('now','-7 days')
