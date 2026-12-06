@@ -5,14 +5,25 @@
 // Each person has one list. Every item is either:
 //   kind = 'self' – something I'm buying myself (price tracking, target price)
 //   kind = 'gift' – a gift idea; family can claim it / mark it purchased. The owner never sees claims.
-// Prices are filled in by a scheduled Claude task that writes to the `prices` table and the items.best_* columns.
+// Prices: an hourly cron re-reads each item's own product page (each item about twice a day) and records the price.
+// Alerts: when a price hits the owner's target (or drops 10%+), the owner gets one email per run, but only owners with
+// users.alerts = 1 (and the address must be a verified Email Routing destination). Sent from alerts@whomemc.com.
 //
 // Local dev: `npx wrangler dev` with DEV_EMAIL in .dev.vars signs you in as that person. Never set DEV_EMAIL on the deployed Worker.
 
 const PAGE_TITLE = 'Wishlist';
+const SITE_URL = 'https://wishlist.whomemc.com';
+const ALERT_FROM = { email: 'alerts@whomemc.com', name: 'Wishlist' };
+const CHECK_EVERY_HOURS = 11;   // an item is due again after this long (cron runs hourly → about twice a day)
+const CHECKS_PER_RUN = 4;       // keep each run small for the Workers free plan
+const DROP_ALERT = 0.10;        // also alert on a 10%+ drop vs. the last recorded price
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(checkPrices(env, { limit: CHECKS_PER_RUN }).then((r) => console.log('price check', JSON.stringify(r))));
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === '/robots.txt') return text('User-agent: *\nDisallow: /\n');
@@ -109,6 +120,11 @@ async function api(request, env, url, me) {
     return json({ me, users });
   }
 
+  if (path === '/api/check' && m === 'POST') {
+    const r = await checkPrices(env, { owner: me.email, limit: 8, force: true });
+    return json(r);
+  }
+
   if (path === '/api/preview' && m === 'POST') {
     const body = await readJson(request);
     return json(await previewUrl(body.url));
@@ -122,7 +138,7 @@ async function api(request, env, url, me) {
       `SELECT i.*, c.claimer, c.status AS claim_status, u.name AS claimer_name
          FROM items i LEFT JOIN claims c ON c.item_id = i.id LEFT JOIN users u ON u.email = c.claimer
         WHERE i.owner = ? ${mine ? '' : "AND i.kind = 'gift'"} AND i.status != 'archived'
-        ORDER BY (i.status = 'bought'), i.priority, i.created_at DESC`).bind(owner).all()).results;
+        ORDER BY (i.status = 'bought'), i.created_at DESC`).bind(owner).all()).results;
     const ids = rows.map((r) => r.id);
     const hist = await historyFor(db, ids);
     const items = rows.map((r) => {
@@ -163,14 +179,28 @@ async function api(request, env, url, me) {
     return json({ ok: true, id: r.id });
   }
 
-  const im = path.match(/^\/api\/items\/(\d+)(\/claim)?$/);
+  const im = path.match(/^\/api\/items\/(\d+)(\/claim|\/check)?$/);
   if (im) {
     const id = Number(im[1]);
     const item = await db.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
     if (!item || item.status === 'archived') return json({ error: 'Not found' }, 404);
     const mine = item.owner === me.email;
+    const canView = mine || item.kind === 'gift'; // other people's private items stay private
 
-    if (im[2]) { // claim
+    if (!im[2] && m === 'GET') {
+      if (!canView) return json({ error: 'Not found' }, 404);
+      return json(await itemDetail(db, item, me));
+    }
+    if (im[2] === '/check') {
+      if (!canView) return json({ error: 'Not found' }, 404);
+      if (m !== 'POST') return json({ error: 'method not allowed' }, 405);
+      if (!item.url) return json({ error: 'This item has no link to check.' }, 400);
+      const r = await checkPrices(env, { id, limit: 1, force: true });
+      const fresh = await db.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
+      return json({ ...(await itemDetail(db, fresh, me)), check: r.items[0] || null, alerts: r.alerts });
+    }
+
+    if (im[2] === '/claim') { // claim
       if (m !== 'POST') return json({ error: 'method not allowed' }, 405);
       if (mine || item.kind !== 'gift') return json({ error: 'You can only claim gift ideas on someone else\'s list.' }, 400);
       const b = await readJson(request);
@@ -208,6 +238,26 @@ async function api(request, env, url, me) {
   return json({ error: 'Not found' }, 404);
 }
 
+async function itemDetail(db, item, me) {
+  const hist = (await db.prepare('SELECT price, store, url, note, checked_at FROM prices WHERE item_id = ? ORDER BY checked_at, id').bind(item.id).all()).results;
+  // One row per store: its latest price, when we saw it, and its lowest price seen.
+  const by = new Map();
+  for (const h of hist) {
+    const key = String(h.store || 'Unknown').toLowerCase();
+    const cur = by.get(key) || { store: h.store || 'Unknown', low: h.price };
+    cur.price = h.price; cur.url = h.url || cur.url; cur.at = h.checked_at; cur.low = Math.min(cur.low, h.price);
+    cur.own = cur.own || (!!item.url && h.url === item.url);
+    by.set(key, cur);
+  }
+  const stores = [...by.values()].sort((a, b) => a.price - b.price);
+  const out = publicItem(item, hist.map((h) => ({ price: h.price, store: h.store, url: h.url, checked_at: h.checked_at })));
+  out.history = hist.map((h) => ({ p: h.price, s: h.store, u: h.url, t: h.checked_at, n: h.note }));
+  out.stores = stores;
+  out.lowest = hist.length ? hist.reduce((a, b) => (b.price < a.price ? b : a)) : null;
+  out.mine = item.owner === me.email;
+  return out;
+}
+
 async function historyFor(db, ids) {
   const out = {};
   if (!ids.length) return out;
@@ -220,7 +270,7 @@ function publicItem(r, hist) {
   return {
     id: r.id, owner: r.owner, kind: r.kind, url: r.url, title: r.title, image: r.image, store: r.store, notes: r.notes,
     target: r.target_price, listed: r.listed_price, priority: r.priority, status: r.status,
-    best: r.best_price, bestStore: r.best_store, bestUrl: r.best_url, checked: r.last_checked, created: r.created_at,
+    best: r.best_price, bestStore: r.best_store, bestUrl: r.best_url, checked: r.last_checked, created: r.created_at, note: r.check_note,
     history: (hist || []).slice(-30).map((h) => ({ p: h.price, s: h.store, u: h.url, t: h.checked_at })),
   };
 }
@@ -365,6 +415,79 @@ async function previewUrl(raw) {
   return out;
 }
 
+// ---------- price checks + email alerts ----------
+async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RUN, force = false } = {}) {
+  const db = env.DB;
+  const due = force ? '' : `AND (last_checked IS NULL OR last_checked < datetime('now', '-${CHECK_EVERY_HOURS} hours'))`;
+  const rows = (await db.prepare(
+    `SELECT i.*, u.name AS owner_name, u.alerts AS owner_alerts FROM items i JOIN users u ON u.email = i.owner
+      WHERE i.status = 'active' AND i.url IS NOT NULL ${owner ? 'AND i.owner = ?' : ''} ${id ? 'AND i.id = ?' : ''} ${due}
+      ORDER BY i.last_checked IS NOT NULL, i.last_checked LIMIT ${Number(limit) || 4}`).bind(...(owner ? [owner] : []), ...(id ? [id] : [])).all()).results;
+  const result = { checked: 0, priced: 0, alerts: 0, items: [] };
+  const alertsByOwner = {};
+  for (const it of rows) {
+    result.checked++;
+    let p = null;
+    try { p = await previewUrl(it.url); } catch (_) {}
+    const price = p && p.price;
+    const store = (p && p.store) || it.store;
+    if (!price) {
+      await db.prepare(`UPDATE items SET last_checked = datetime('now'), check_note = ? WHERE id = ?`).bind(p && p.fetchError ? 'blocked' : 'no-price', it.id).run();
+      result.items.push({ id: it.id, price: null });
+      continue;
+    }
+    result.priced++;
+    const last = await db.prepare('SELECT price, checked_at FROM prices WHERE item_id = ? ORDER BY checked_at DESC, id DESC LIMIT 1').bind(it.id).first();
+    // Keep history small: record when the price changed or the last record is older than ~20 hours.
+    const stale = !last || (Date.now() - Date.parse(last.checked_at.replace(' ', 'T') + 'Z')) > 20 * 3600e3;
+    if (!last || last.price !== price || stale) {
+      await db.prepare('INSERT INTO prices (item_id, price, store, url, note) VALUES (?, ?, ?, ?, ?)').bind(it.id, price, store, it.url, 'auto check').run();
+    }
+    // Best price = today's store price, unless another store was cheaper within the last 7 days.
+    const other = await db.prepare(`SELECT price, store, url FROM prices WHERE item_id = ? AND checked_at > datetime('now','-7 days')
+      AND url IS NOT NULL AND url != ? ORDER BY price LIMIT 1`).bind(it.id, it.url).first();
+    const best = other && other.price < price ? other : { price, store, url: it.url };
+    await db.prepare(`UPDATE items SET best_price = ?, best_store = ?, best_url = ?, last_checked = datetime('now'), check_note = 'ok' WHERE id = ?`)
+      .bind(best.price, best.store, best.url, it.id).run();
+    result.items.push({ id: it.id, price });
+
+    // Alert rules
+    const hitTarget = it.target_price != null && price <= it.target_price;
+    const dropped = last && last.price > 0 && price <= last.price * (1 - DROP_ALERT);
+    const already = it.alerted_price != null && price >= it.alerted_price;
+    if ((hitTarget || dropped) && !already) {
+      if (it.owner_alerts) (alertsByOwner[it.owner] ||= { name: it.owner_name, items: [] }).items.push({ it, price, store, was: last && last.price, hitTarget, dropped });
+      await db.prepare('UPDATE items SET alerted_price = ? WHERE id = ?').bind(price, it.id).run();
+    } else if (it.alerted_price != null && it.target_price != null && price > it.target_price) {
+      await db.prepare('UPDATE items SET alerted_price = NULL WHERE id = ?').bind(it.id).run(); // re-arm once it goes back up
+    }
+  }
+  for (const [email, a] of Object.entries(alertsByOwner)) {
+    try { await sendAlert(env, email, a); result.alerts += a.items.length; } catch (e) { console.log('alert email failed', e && (e.code || e.message)); result.emailError = e && (e.code || e.message); }
+  }
+  return result;
+}
+
+async function sendAlert(env, to, a) {
+  if (!env.EMAIL) throw new Error('no EMAIL binding');
+  const money = (n) => '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 });
+  const esc = (x) => String(x ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const line = (x) => `${x.it.title}: ${money(x.price)} at ${x.store || 'the store'}` +
+    (x.hitTarget ? ` (your target: ${money(x.it.target_price)})` : '') + (x.was && x.was > x.price ? ` (was ${money(x.was)})` : '');
+  const subject = a.items.length === 1 ? `Price drop: ${a.items[0].it.title.slice(0, 60)} is ${money(a.items[0].price)}` : `${a.items.length} price drops on your wishlist`;
+  const text = a.items.map((x) => '• ' + line(x) + '\n  ' + x.it.url).join('\n\n') + `\n\nOpen your list: ${SITE_URL}`;
+  const html = `<div style="font:15px/1.5 -apple-system,system-ui,sans-serif;color:#1d1d1f;max-width:560px">` +
+    a.items.map((x) => `<table role="presentation" style="margin:0 0 16px;border-collapse:collapse"><tr>` +
+      (x.it.image ? `<td style="padding-right:12px;vertical-align:top"><img src="${esc(x.it.image)}" width="72" height="72" style="object-fit:contain;border-radius:8px;background:#f2f0ed" alt=""></td>` : '') +
+      `<td style="vertical-align:top"><a href="${esc(x.it.url)}" style="color:#1d1d1f;font-weight:600;text-decoration:none">${esc(x.it.title)}</a><br>` +
+      `<span style="font-size:18px;font-weight:700;color:#2e8b57">${money(x.price)}</span> at ${esc(x.store || 'the store')}` +
+      (x.was && x.was > x.price ? ` <s style="color:#6e6e73">${money(x.was)}</s>` : '') +
+      (x.hitTarget ? `<br><span style="color:#2e8b57">Under your ${money(x.it.target_price)} target</span>` : '') +
+      `</td></tr></table>`).join('') +
+    `<p><a href="${SITE_URL}" style="color:#c0392b">Open your wishlist</a></p></div>`;
+  await env.EMAIL.send({ from: ALERT_FROM, to, subject, text, html });
+}
+
 // ---------- helpers ----------
 function cookie(request, name) {
   const m = (request.headers.get('cookie') || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
@@ -407,7 +530,7 @@ header{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88
 .body{flex:1;min-width:0}.t{font-weight:600;margin:0 0 2px;overflow-wrap:anywhere}.t a{color:inherit;text-decoration:none}
 .meta{color:var(--mut);font-size:13px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .chip{background:var(--chip);border-radius:6px;padding:1px 7px;font-size:12px;color:var(--fg)}.chip.gift{background:color-mix(in srgb,var(--acc) 18%,transparent)}.chip.self{background:color-mix(in srgb,var(--grn) 18%,transparent)}
-.price{margin-top:6px;font-size:14px}.price b{font-size:17px}.deal{color:var(--grn);font-weight:600}.warn{color:var(--amb)}
+.price{margin-top:6px;font-size:14px}.price a{color:inherit;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:2px}.price b{font-size:17px}.deal{color:var(--grn);font-weight:600}.warn{color:var(--amb)}
 .notes{font-size:14px;margin-top:4px;white-space:pre-wrap}
 .acts{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
 button,.btn{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:9px;padding:6px 11px;cursor:pointer;text-decoration:none}
@@ -425,6 +548,14 @@ textarea{min-height:64px;resize:vertical}.row{display:grid;grid-template-columns
 .foot{display:flex;gap:8px;justify-content:flex-end}
 .spark{display:block;margin-top:4px}details.hist{font-size:13px;color:var(--mut);margin-top:4px}details.hist summary{cursor:pointer}
 h3.sec{font-size:14px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em;margin:22px 0 4px}
+.acts.slim{margin-top:6px}.acts.slim button{font-size:13px;padding:4px 9px}
+.det{padding:16px;display:grid;gap:12px}.det h2{margin:0;font-size:18px;line-height:1.3}.det h2 a{color:inherit;text-decoration:none}
+.dhead{display:flex;gap:12px;align-items:flex-start}.dhead .thumb{width:72px;height:72px}
+.chart{width:100%;height:auto;display:block;color:var(--acc)}.chart text{fill:var(--mut);font-size:10px}
+table.st{width:100%;border-collapse:collapse;font-size:14px}table.st td{padding:7px 4px;border-top:1px solid var(--line)}table.st td.r{text-align:right;white-space:nowrap}
+table.st tr.best td{font-weight:600}table.st a{color:inherit}
+.hlist{font-size:13px;color:var(--mut);display:grid;gap:3px;max-height:180px;overflow:auto}
+h3.dsec{margin:4px 0 0;font-size:13px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
 .toast{position:fixed;left:50%;bottom:calc(90px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:999px;font-size:14px;z-index:20;opacity:0;transition:opacity .2s}.toast.on{opacity:1}
 `;
 
@@ -433,6 +564,7 @@ const APP_HTML = `
 <main class="wrap" id="main"><p class="empty">Loading…</p></main>
 <button class="fab pri" id="addBtn" hidden>＋ Add</button>
 <div class="toast" id="toast"></div>
+<dialog id="det"><div class="det" id="detBody"></div></dialog>
 <dialog id="dlg"><form class="ed" id="form" method="dialog">
   <h2 id="fTitle">Add an item</h2>
   <label>Link<input name="url" type="url" inputmode="url" placeholder="Paste a product link" autocomplete="off"></label>
@@ -440,7 +572,7 @@ const APP_HTML = `
   <label>Name<input name="title" placeholder="Fills in from the link"></label>
   <div class="kind"><label><input type="radio" name="kind" value="self" checked><span>🔒 I'm buying it<br><small>Only you see it</small></span></label><label><input type="radio" name="kind" value="gift"><span>🎁 Gift idea<br><small>Family can see and claim it</small></span></label></div>
   <div class="row"><label>Price now<input name="listed" inputmode="decimal" placeholder="$"></label><label>Alert me under<input name="target" inputmode="decimal" placeholder="$ (optional)"></label></div>
-  <div class="row"><label>Priority<select name="priority"><option value="1">★★★ Really want</option><option value="2" selected>★★ Want</option><option value="3">★ Nice to have</option></select></label><label>Store<input name="store" placeholder="Auto"></label></div>
+  <label>Store<input name="store" placeholder="Auto"></label>
   <label>Notes (size, color, model…)<textarea name="notes"></textarea></label>
   <input type="hidden" name="image">
   <div class="foot"><button type="button" id="fCancel">Cancel</button><button class="pri" id="fSave" value="save">Save</button></div>
@@ -499,7 +631,7 @@ async function show() {
     if (j.mine) {
       head = '<div class="bar">' + [['all', 'All'], ['self', '🔒 Buying'], ['gift', '🎁 Gift ideas']].map(([k, n]) => '<button class="seg tab' + (FILTER === k ? ' on' : '') + '" data-f="' + k + '">' + n + '</button>').join('') + '</div>';
       if (FILTER !== 'all') items = items.filter((i) => i.kind === FILTER);
-      head += '<p class="meta">🔒 Buying items are private to you. 🎁 Gift ideas are shared with the family.</p>';
+      head += '<p class="meta">🔒 Buying items are private to you. 🎁 Gift ideas are shared with the family. Prices are checked about twice a day. <button class="seg" id="checkNow" style="font-size:12px;padding:3px 9px">Check now</button></p>';
     } else {
       head = '<p class="meta" style="margin-top:12px">' + esc(name) + '\\'s gift ideas. Claim one so nobody doubles up. ' + esc(name) + ' won\\'t see who claimed what.</p>';
     }
@@ -519,7 +651,6 @@ function spark(h) {
 
 function card(i) {
   const mine = i.owner === ME.email;
-  const stars = '★'.repeat(4 - (i.priority || 2));
   const now = i.best ?? i.listed;
   let price = '';
   if (now != null) {
@@ -529,10 +660,11 @@ function card(i) {
     else if (i.target != null) price += ' <span class="meta">· target ' + money(i.target) + '</span>';
     if (i.history.length > 1 && now <= lowest) price += ' <span class="deal">· lowest yet</span>';
     price += '</div>';
-    if (i.checked) price += '<div class="meta">Checked ' + ago(i.checked) + '</div>';
+    if (i.checked) price += '<div class="meta">Checked ' + ago(i.checked) + (i.note === 'blocked' ? ' · store blocked the last check' : '') + '</div>';
   } else if (i.target != null) price = '<div class="price meta">Target ' + money(i.target) + ' · price not checked yet</div>';
-  const hist = i.history.length > 1 ? '<details class="hist"><summary>Price history (' + i.history.length + ')</summary>' + spark(i.history) +
-    i.history.slice().reverse().slice(0, 10).map((h) => '<div>' + money(h.p) + (h.s ? ' · ' + esc(h.s) : '') + ' · ' + ago(h.t) + '</div>').join('') + '</details>' : '';
+  const nStores = new Set(i.history.map((h) => String(h.s || '').toLowerCase())).size;
+  const hist = '<div class="acts slim"><button data-a="detail" data-id="' + i.id + '">Prices' + (i.history.length ? ' &amp; history' : '') + (nStores > 1 ? ' · ' + nStores + ' stores' : '') + '</button>' +
+    (i.url && i.status !== 'bought' ? '<button data-a="check" data-id="' + i.id + '">↻ Check price</button>' : '') + '</div>';
   let acts = '';
   if (mine) {
     acts = '<div class="acts"><button data-a="edit" data-id="' + i.id + '">Edit</button>' +
@@ -549,17 +681,95 @@ function card(i) {
   const title = i.url ? '<a href="' + esc(i.url) + '" target="_blank" rel="noopener">' + esc(i.title) + '</a>' : esc(i.title);
   return '<article class="card' + (i.status === 'bought' ? ' bought' : '') + '"><div class="thumb"' + img + '>' + (i.image ? '' : (i.kind === 'gift' ? '🎁' : '🛒')) + '</div><div class="body">' +
     '<p class="t">' + title + '</p><div class="meta">' + (mine ? '<span class="chip ' + i.kind + '" title="' + (i.kind === 'gift' ? 'Your family can see this' : 'Only you can see this') + '">' + (i.kind === 'gift' ? '🎁 Gift idea · shared' : '🔒 Buying · private') + '</span>' : '') +
-    '<span title="priority">' + stars + '</span>' + (i.store ? '<span>' + esc(i.store) + '</span>' : '') + (i.ownerName ? '<span>for ' + esc(i.ownerName) + '</span>' : '') + '</div>' +
+    (i.store ? '<span>' + esc(i.store) + '</span>' : '') + (i.ownerName ? '<span>for ' + esc(i.ownerName) + '</span>' : '') + '</div>' +
     price + hist + (i.notes ? '<div class="notes">' + esc(i.notes) + '</div>' : '') + acts + '</div></article>';
 }
+
+function chart(hist) {
+  // Best (lowest) price seen each day, across all stores.
+  const days = new Map();
+  for (const h of hist) { const d = String(h.t).slice(0, 10); if (!days.has(d) || h.p < days.get(d)) days.set(d, h.p); }
+  const pts = [...days].map(([d, p]) => ({ d, p }));
+  if (pts.length < 2) return '<p class="meta">The chart fills in as prices are checked (about twice a day).</p>';
+  const W = 320, H = 130, L = 40, R = 8, T = 10, B = 22;
+  const ps = pts.map((x) => x.p), lo = Math.min(...ps), hi = Math.max(...ps), span = hi - lo || hi * 0.1 || 1;
+  const t0 = Date.parse(pts[0].d), t1 = Date.parse(pts[pts.length - 1].d), tspan = t1 - t0 || 1;
+  const X = (d) => L + (Date.parse(d) - t0) / tspan * (W - L - R), Y = (p) => T + (1 - (p - lo + span * 0.1) / (span * 1.2)) * (H - T - B);
+  // step line: a price holds until it changes
+  let dpath = 'M' + X(pts[0].d).toFixed(1) + ' ' + Y(pts[0].p).toFixed(1);
+  for (let k = 1; k < pts.length; k++) dpath += ' H' + X(pts[k].d).toFixed(1) + ' V' + Y(pts[k].p).toFixed(1);
+  const fmt = (d) => new Date(d + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  return '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Price history">' +
+    '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(hi).toFixed(1) + '" y2="' + Y(hi).toFixed(1) + '" stroke="var(--line)"/>' +
+    '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(lo).toFixed(1) + '" y2="' + Y(lo).toFixed(1) + '" stroke="var(--line)"/>' +
+    '<text x="' + (L - 4) + '" y="' + (Y(hi) + 3).toFixed(1) + '" text-anchor="end">' + money(hi) + '</text>' +
+    '<text x="' + (L - 4) + '" y="' + (Y(lo) + 3).toFixed(1) + '" text-anchor="end">' + money(lo) + '</text>' +
+    '<path d="' + dpath + '" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>' +
+    pts.map((x) => '<circle cx="' + X(x.d).toFixed(1) + '" cy="' + Y(x.p).toFixed(1) + '" r="2.6" fill="currentColor"/>').join('') +
+    '<text x="' + L + '" y="' + (H - 6) + '">' + fmt(pts[0].d) + '</text>' +
+    '<text x="' + (W - R) + '" y="' + (H - 6) + '" text-anchor="end">' + fmt(pts[pts.length - 1].d) + '</text></svg>';
+}
+
+let DETAIL = null;
+async function openDetail(id, data) {
+  const det = $('#det'), body = $('#detBody');
+  if (!data) { body.innerHTML = '<p class="meta">Loading…</p>'; if (!det.open) det.showModal(); }
+  try { data = data || await call('/api/items/' + id); } catch (e) { body.innerHTML = '<p class="meta">' + esc(e.message) + '</p><div class="foot"><button data-x="close">Close</button></div>'; return; }
+  DETAIL = data;
+  const i = data;
+  const img = i.image ? ' style="background-image:url(&quot;' + esc(i.image) + '&quot;)"' : '';
+  const best = i.stores.length ? i.stores[0] : null;
+  const rows = i.stores.map((s, k) => '<tr class="' + (k === 0 && i.stores.length > 1 ? 'best' : '') + '"><td>' + (s.url ? '<a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.store) + '</a>' : esc(s.store)) +
+    (s.own ? ' <span class="meta" style="display:inline">· your link</span>' : '') + '</td><td class="r">' + money(s.price) + '</td><td class="r meta" style="display:table-cell">' + ago(s.at) + '</td></tr>').join('');
+  body.innerHTML =
+    '<div class="dhead"><div class="thumb"' + img + '>' + (i.image ? '' : (i.kind === 'gift' ? '🎁' : '🛒')) + '</div><div style="flex:1;min-width:0">' +
+      '<h2>' + (i.url ? '<a href="' + esc(i.url) + '" target="_blank" rel="noopener">' + esc(i.title) + '</a>' : esc(i.title)) + '</h2>' +
+      '<div class="price">' + (best ? 'Best now <b>' + money(best.price) + '</b> at ' + esc(best.store) : (i.listed != null ? 'Listed <b>' + money(i.listed) + '</b>' : 'No price yet')) +
+      (i.target != null ? ' <span class="' + (best && best.price <= i.target ? 'deal' : 'meta') + '" style="display:inline">· target ' + money(i.target) + '</span>' : '') + '</div>' +
+      (i.lowest ? '<div class="meta">Lowest seen ' + money(i.lowest.price) + (i.lowest.store ? ' at ' + esc(i.lowest.store) : '') + ' · ' + ago(i.lowest.checked_at) + '</div>' : '') +
+      (i.checked ? '<div class="meta">Last checked ' + ago(i.checked) + (i.note === 'blocked' ? ' · store blocked the check' : '') + '</div>' : '') +
+    '</div></div>' +
+    (i.url ? '<div class="acts" style="margin:0"><button class="pri" data-x="check">↻ Check price now</button></div>' : '') +
+    '<h3 class="dsec">Price history</h3>' + chart(i.history) +
+    '<h3 class="dsec">Prices by store</h3>' + (rows ? '<table class="st">' + rows + '</table>' : '<p class="meta">No prices yet.</p>') +
+    '<p class="meta">Your link is checked about twice a day. Other stores are searched once a day.</p>' +
+    (i.history.length ? '<details><summary class="meta" style="display:list-item;cursor:pointer">All checks (' + i.history.length + ')</summary><div class="hlist">' +
+      i.history.slice().reverse().map((h) => '<div>' + money(h.p) + (h.s ? ' · ' + esc(h.s) : '') + ' · ' + ago(h.t) + '</div>').join('') + '</div></details>' : '') +
+    '<div class="foot"><button data-x="close">Close</button></div>';
+}
+$('#detBody').onclick = async (e) => {
+  const b = e.target.closest('button[data-x]'); if (!b) return;
+  if (b.dataset.x === 'close') { $('#det').close(); return; }
+  if (b.dataset.x === 'check' && DETAIL) {
+    b.disabled = true; b.textContent = 'Checking…';
+    try {
+      const r = await call('/api/items/' + DETAIL.id + '/check', { method: 'POST' });
+      toast(r.check && r.check.price != null ? 'Checked: ' + money(r.check.price) : 'Couldn’t read a price from the store page');
+      openDetail(DETAIL.id, r); show();
+    } catch (err) { toast(err.message); b.disabled = false; b.textContent = '↻ Check price now'; }
+  }
+};
+$('#det').addEventListener('click', (e) => { if (e.target.id === 'det') $('#det').close(); });
 
 let CACHE = {};
 $('#main').onclick = async (e) => {
   const f = e.target.closest('[data-f]'); if (f) { FILTER = f.dataset.f; return show(); }
+  if (e.target.id === 'checkNow') {
+    e.target.disabled = true; e.target.textContent = 'Checking…';
+    try { const r = await call('/api/check', { method: 'POST' }); toast('Checked ' + r.checked + ' item' + (r.checked === 1 ? '' : 's') + (r.alerts ? ' · ' + r.alerts + ' alert email sent' : '')); }
+    catch (err) { toast(err.message); }
+    return show();
+  }
   const b = e.target.closest('button[data-a]'); if (!b) return;
   const id = b.dataset.id, a = b.dataset.a;
   b.disabled = true;
   try {
+    if (a === 'detail') { b.disabled = false; return openDetail(id); }
+    if (a === 'check') {
+      b.textContent = 'Checking…';
+      const r = await call('/api/items/' + id + '/check', { method: 'POST' });
+      toast(r.check && r.check.price != null ? 'Now ' + money(r.check.price) + ' at ' + (r.store || 'the store') : 'Couldn’t read a price from the store page');
+    }
     if (a === 'edit') { const j = await call('/api/items?owner=' + encodeURIComponent(ME.email)); openForm(j.items.find((x) => String(x.id) === id)); b.disabled = false; return; }
     if (a === 'del') { if (!confirm('Delete this item?')) { b.disabled = false; return; } await call('/api/items/' + id, { method: 'DELETE' }); toast('Deleted'); }
     if (a === 'bought') { await call('/api/items/' + id, { method: 'PATCH', body: { status: 'bought' } }); toast('Marked bought'); }
@@ -576,7 +786,7 @@ function openForm(item, preset) {
   EDIT = item || null;
   form.reset(); form.image.value = ''; pvFor = ''; $('#pv').hidden = true;
   $('#fTitle').textContent = item ? 'Edit item' : 'Add an item';
-  const v = item ? { url: item.url, title: item.title, kind: item.kind, listed: item.listed, target: item.target, priority: item.priority, store: item.store, notes: item.notes, image: item.image } : (preset || {});
+  const v = item ? { url: item.url, title: item.title, kind: item.kind, listed: item.listed, target: item.target, store: item.store, notes: item.notes, image: item.image } : (preset || {});
   for (const [k, val] of Object.entries(v)) { if (k === 'kind') form.kind.value = val || 'self'; else if (form[k] && val != null) form[k].value = val; }
   if (!item && VIEW === 'mine' && FILTER === 'gift' && !(preset && preset.kind)) form.kind.value = 'gift';
   dlg.showModal();
