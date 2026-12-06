@@ -18,6 +18,9 @@ Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.co
   Family can "Watch price" on someone else's gift idea (table `watches`; claiming watches automatically) and get emailed on a
   10%+ drop or new low, and can "Fix details" (name, link, notes, price) on gift ideas; that sets `items.edited_by`.
   Once a day (the 00:xx UTC cron run) each user with alerts on gets one email listing new gift ideas others added (`users.last_digest`).
+  Family page (admins only, `users.admin = 1`): add, rename and remove people, turn alerts on/off, make admins. With the
+  `CF_API_TOKEN` secret (Account: Access: Policies Edit + Email Routing Addresses Edit) it also updates the Wishlist Access
+  policy (`ACCESS_POLICY_ID`) and adds Email Routing destination addresses; without it, add sign-ins in the dashboard.
   Add from iPhone: open `https://wishlist.whomemc.com/add?url=<link>` (e.g. from a share-sheet Shortcut). Add `&kind=gift` for a gift idea.
 
 Tech, deals and euchre are public (no login). Picks on the deals site are saved in the visitor's browser. If Cloudflare Access is ever put in front of
