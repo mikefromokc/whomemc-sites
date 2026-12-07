@@ -18,6 +18,46 @@ const CHECK_EVERY_HOURS = 11;   // an item is due again after this long (cron ru
 const CHECKS_PER_RUN = 4;       // keep each run small for the Workers free plan
 const DROP_ALERT = 0.10;        // also alert on a 10%+ drop vs. the last recorded price
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+const BROWSER_HEADERS = { 'user-agent': UA, accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'accept-language': 'en-US,en;q=0.9', 'upgrade-insecure-requests': '1' };
+// Bot-check / block pages (Shopify "Verifying your connection...", Cloudflare "Just a moment", Amazon captcha, Akamai/PerimeterX/Incapsula).
+const BLOCK_TITLE = /verifying your connection|just a moment|attention required|access denied|robot check|are you a (human|robot)|captcha|pardon our interruption|request unsuccessful|security check|forbidden|page not found|sorry/i;
+const BLOCK_BODY = /validateCaptcha|px-captcha|cf-chl|challenge-platform|_Incapsula_Resource|Verifying your connection|enter the characters you see below/i;
+function looksBlocked(status, html, title) {
+  if ([401, 403, 429, 503].includes(status)) return true;
+  if (BLOCK_TITLE.test(title || '')) return true;
+  return html.length < 80000 && BLOCK_BODY.test(html);
+}
+const isAmazon = (u) => /(^|\.)amazon\.|(^|\/\/)a\.co\//i.test(u);
+// Amazon: the buy-box price, not the first price anywhere on the page (that can be another product's).
+function amazonPrice(h) {
+  const ids = ['corePrice_feature_div', 'corePriceDisplay_desktop_feature_div', 'apex_desktop', 'apex_offerDisplay_desktop', 'price_inside_buybox', 'newBuyBoxPrice', 'tp_price_block_total_price_ww'];
+  for (const id of ids) {
+    const i = h.indexOf('id="' + id + '"');
+    if (i < 0) continue;
+    const m = h.slice(i, i + 8000).match(/class="a-offscreen">\s*\$([0-9,]+\.[0-9]{2})\s*</);
+    if (m) return Number(m[1].replace(/,/g, ''));
+  }
+  return null;
+}
+// Shopify stores: /products/<handle>.js is JSON with prices in cents (works when the HTML page is behind a bot check).
+async function fallbackPrice(origUrl, finalUrl) {
+  for (const raw of [finalUrl, origUrl]) {
+    let x; try { x = new URL(raw); } catch (_) { continue; }
+    const m = x.pathname.match(/\/products\/([^/?#]+)/);
+    if (!m) continue;
+    try {
+      const r = await fetch(`${x.origin}/products/${m[1]}.js`, { headers: { 'user-agent': UA, accept: 'application/json' } });
+      if (!r.ok) continue;
+      const j = await r.json();
+      const vid = x.searchParams.get('variant');
+      const vs = j.variants || [];
+      const v = (vid && vs.find((v) => String(v.id) === vid)) || vs.find((v) => v.available) || vs[0];
+      const cents = v ? v.price : j.price;
+      if (cents > 0) return { price: Math.round(cents) / 100, source: vid ? 'shopify variant' : 'shopify product', title: j.title || '' };
+    } catch (_) {}
+  }
+  return null;
+}
 
 export default {
   async scheduled(event, env, ctx) {
@@ -468,10 +508,20 @@ async function previewUrl(raw) {
   const out = { url: u, store: storeName(u), title: '', image: '', price: null };
   try {
     const ctl = AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined;
-    const r = await fetch(u, { headers: { 'user-agent': UA, accept: 'text/html,*/*', 'accept-language': 'en-US,en;q=0.9' }, redirect: 'follow', signal: ctl });
+    const r = await fetch(u, { headers: BROWSER_HEADERS, redirect: 'follow', signal: ctl });
     out.url = r.url || u;
     out.store = storeName(out.url);
     const h = (await r.text()).slice(0, 1500000);
+    out.status = r.status;
+    const rawTitle = decodeEntities((h.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '');
+    if (looksBlocked(r.status, h, rawTitle)) {
+      out.blocked = true;
+      out.blockReason = r.status !== 200 ? 'http ' + r.status : rawTitle.trim().slice(0, 60) || 'challenge page';
+      const fb = await fallbackPrice(u, out.url);
+      if (fb) { out.price = fb.price; out.priceSource = fb.source; out.title = fb.title && !BLOCK_TITLE.test(fb.title) ? cleanTitle(fb.title, out.store, hostBase(out.url)) : ''; out.blocked = false; }
+      if (!out.title) out.title = titleFromUrl(out.url) || titleFromUrl(u);
+      return out;
+    }
     const meta = (name) => {
       for (const tag of h.match(/<meta\b[^>]*>/gi) || []) {
         const key = tag.match(/\b(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i);
@@ -492,7 +542,7 @@ async function previewUrl(raw) {
       const t = h.match(/id=["']productTitle["'][^>]*>([\s\S]*?)<\/span>/i) || h.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
       title = t ? decodeEntities(t[1]) : '';
     }
-    if (/robot|captcha|access denied|page not found|sorry/i.test(title) || /^[\w.\s'-]{0,20}\.(com|net)$/i.test(title) || title.toLowerCase() === out.store.toLowerCase()) title = '';
+    if (BLOCK_TITLE.test(title) || /^[\w.\s'-]{0,20}\.(com|net)$/i.test(title) || title.toLowerCase() === out.store.toLowerCase()) title = '';
     const suffix = title.match(/\s[|\u2013\u2014-]\s+([^|\u2013\u2014]{2,40})$/);
     const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     if (suffix && !site && !isKnownStore(out.url) && norm(suffix[1]) === norm(hostBase(out.url))) out.store = suffix[1].trim();
@@ -508,20 +558,22 @@ async function previewUrl(raw) {
     // the most common offer price (not the first: product data often lists sale prices for other colors/sizes).
     const num = (v) => { const n = Number(String(v ?? '').replace(/[^0-9.]/g, '')); return Number.isFinite(n) && n > 0 && n < 100000 ? Math.round(n * 100) / 100 : null; };
     let price = null, source = '';
+    const amazon = isAmazon(out.url) || isAmazon(u);
+    if (amazon) { const ap = amazonPrice(h); if (ap) { price = ap; source = 'amazon buy box'; } }
     const metaPrice = num(meta('product:price:amount') || meta('og:price:amount') || meta('price'));
-    if (metaPrice) { price = metaPrice; source = 'meta'; }
+    if (!price && metaPrice) { price = metaPrice; source = 'meta'; }
     if (!price) {
       const offers = collectOffers(ld);
       const pick = pickOffer(offers, out.url, u);
       if (pick) { price = pick.price; source = pick.why; }
       out.candidates = offers.slice(0, 12).map((o) => ({ p: o.price, sku: o.sku || undefined, c: o.color || undefined, s: o.size || undefined }));
     }
-    if (!price) {
+    if (!price && !amazon) {
       const hits = [...h.matchAll(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)/g)].slice(0, 300).map((m) => num(m[1])).filter(Boolean);
       const md = modePrice(hits);
       if (md) { price = md; source = hits.length > 1 ? 'page data (most common of ' + hits.length + ')' : 'page data'; }
     }
-    if (!price) { const a = h.match(/class=["']a-offscreen["']>\$([0-9,]+\.[0-9]{2})</); if (a) { price = num(a[1]); source = 'amazon price block'; } }
+    if (!price && !amazon) { const a = h.match(/class=["']a-offscreen["']>\$([0-9,]+\.[0-9]{2})</); if (a) { price = num(a[1]); source = 'amazon price block'; } }
     if (price) { out.price = price; out.priceSource = source; }
   } catch (e) { out.fetchError = true; }
   if (!out.title) out.title = titleFromUrl(out.url) || titleFromUrl(u);
@@ -679,8 +731,10 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
     const store = (p && p.store) || it.store;
     await refreshDetails(db, it, p);
     if (!price) {
-      await db.prepare(`UPDATE items SET last_checked = datetime('now'), check_note = ? WHERE id = ?`).bind(p && p.fetchError ? 'blocked' : 'no-price', it.id).run();
-      result.items.push({ id: it.id, price: null });
+      const note = !p || p.fetchError || p.blocked ? 'blocked' : 'no-price';
+      await db.prepare(`UPDATE items SET last_checked = datetime('now'), check_note = ? WHERE id = ?`).bind(note, it.id).run();
+      console.log('no price', it.id, p && p.status, (p && (p.blockReason || (p.fetchError ? 'fetch error' : ''))) || note);
+      result.items.push({ id: it.id, price: null, note, status: p && p.status, reason: p && p.blockReason });
       continue;
     }
     result.priced++;
@@ -697,7 +751,7 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
     const best = other && other.price < price ? other : { price, store, url: it.url };
     await db.prepare(`UPDATE items SET best_price = ?, best_store = ?, best_url = ?, last_checked = datetime('now'), check_note = 'ok' WHERE id = ?`)
       .bind(best.price, best.store, best.url, it.id).run();
-    result.items.push({ id: it.id, price });
+    result.items.push({ id: it.id, price, status: p.status, source: p.priceSource });
 
     // Alert rules
     const hitTarget = it.target_price != null && price <= it.target_price;
@@ -732,7 +786,8 @@ async function checkPrices(env, { owner = null, id = null, limit = CHECKS_PER_RU
 
 // Keep picture, store name and (automatic) title in sync with the store page.
 async function refreshDetails(db, it, p) {
-  if (!p || p.fetchError) return;
+  if (!p || p.fetchError || p.blocked) return;   // a bot-check page must never overwrite the item's details
+  if (p.title && BLOCK_TITLE.test(p.title)) p.title = '';
   const sets = [], vals = [];
   if (p.image && p.image !== it.image) { sets.push('image = ?'); vals.push(p.image); }
   if (p.store && p.store !== it.store) { sets.push('store = ?'); vals.push(p.store); }
