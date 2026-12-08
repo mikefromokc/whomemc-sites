@@ -20,12 +20,28 @@ let TRASH = null;
 async function call(path, opts = {}) {
   const o = { method: opts.method || 'GET', headers: {} };
   if (opts.body !== undefined) { o.body = JSON.stringify(opts.body); o.headers['content-type'] = 'application/json'; }
+  o.redirect = 'manual'; // an expired Google/Access sign-in shows up as a redirect to the login page
+  o.credentials = 'same-origin';
   let r;
-  try { r = await fetch(path, o); } catch (e) { throw new Error("Can't reach the server. Check your connection."); }
-  if (r.redirected || (r.headers.get('content-type') || '').includes('text/html')) { location.reload(); throw new Error('Signing in again…'); }
+  try { r = await fetch(path, o); } catch (e) {
+    // Safari reports a blocked sign-in redirect as a network error, so retry once and then sign in again.
+    try { await new Promise((res) => setTimeout(res, 800)); r = await fetch(path, o); } catch (_) { return signInAgain(); }
+  }
+  if (r.type === 'opaqueredirect' || r.status === 0 || r.redirected || (r.headers.get('content-type') || '').includes('text/html')) return signInAgain();
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(j.error || 'HTTP ' + r.status); e.status = r.status; e.data = j; throw e; }
   return j;
+}
+// Reload the page so Cloudflare Access can send the person through Google sign-in again (at most once a minute).
+function signInAgain() {
+  let last = 0;
+  try { last = +sessionStorage.getItem('reauth') || 0; } catch (_) {}
+  if (Date.now() - last > 60e3) {
+    try { sessionStorage.setItem('reauth', String(Date.now())); } catch (_) {}
+    location.href = '/?signin=' + Date.now();
+    return new Promise(() => {});
+  }
+  throw new Error("Can't reach the server. Check your connection, or sign out and back in from Settings.");
 }
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), 2600); }
 const fail = (e) => toast(e.message || String(e));
@@ -139,7 +155,7 @@ async function boot() {
     ME = j.me; USERS = j.users; VAPID = j.vapid; SUBS = j.subs;
   } catch (e) {
     if (e.status === 403) return gate(e.data || {});
-    document.body.innerHTML = `<div class="gate"><p>${esc(e.message)}</p><button class="pill" onclick="location.reload()">Try again</button></div>`;
+    document.body.innerHTML = `<div class="gate"><p>${esc(e.message)}</p><p><button class="pill" onclick="location.reload()">Try again</button></p><p><a href="/cdn-cgi/access/logout">Sign out and sign in again</a></p></div>`;
     return;
   }
   if (ME.tz !== TZ) call('/api/me', { method: 'PATCH', body: { tz: TZ } }).catch(() => {});
