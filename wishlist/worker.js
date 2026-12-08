@@ -924,6 +924,8 @@ table.st{width:100%;border-collapse:collapse;font-size:14px}table.st td{padding:
 table.st tr.best td{font-weight:600}table.st a{color:inherit}
 .hlist{font-size:13px;color:var(--mut);display:grid;gap:3px;max-height:180px;overflow:auto}
 h3.dsec{margin:4px 0 0;font-size:13px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+.grid{display:block}
+@media (min-width:900px){.wrap,.hd,.tabs{max-width:1240px;padding-left:24px;padding-right:24px}.wrap.narrow{max-width:760px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:12px;margin:10px 0}.grid .card{margin:0}}
 .toast{position:fixed;left:50%;bottom:calc(90px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:999px;font-size:14px;z-index:20;opacity:0;transition:opacity .2s}.toast.on{opacity:1}
 `;
 
@@ -992,11 +994,12 @@ async function show() {
   const main = $('#main');
   try {
     $('#addBtn').hidden = VIEW === 'admin';
+    main.classList.toggle('narrow', VIEW === 'admin');
     if (VIEW === 'admin') return showAdmin();
     if (VIEW === 'claims') {
       const j = await call('/api/claims');
       main.innerHTML = '<p class="meta" style="margin-top:12px">Gifts you\\'ve claimed for others. They can\\'t see this.</p>' +
-        (j.items.length ? groupBy(j.items, 'ownerName').map(([n, items]) => '<h3 class="sec">For ' + esc(n) + '</h3>' + items.map(card).join('')).join('')
+        (j.items.length ? groupBy(j.items, 'ownerName').map(([n, items]) => '<h3 class="sec">For ' + esc(n) + '</h3><div class="grid">' + items.map(card).join('') + '</div>').join('')
           : '<p class="empty">Nothing claimed yet. Open someone\\'s list and tap “I\\'ll get this.”</p>');
       return;
     }
@@ -1013,8 +1016,8 @@ async function show() {
       head = '<p class="meta" style="margin-top:12px">' + esc(name) + '\\'s gift ideas. Claim one so nobody doubles up. ' + esc(name) + ' won\\'t see who claimed what.</p>';
     }
     const active = items.filter((i) => i.status !== 'bought'), bought = items.filter((i) => i.status === 'bought');
-    main.innerHTML = head + (active.length ? active.map(card).join('') : '<p class="empty">' + (j.mine ? 'Your list is empty. Tap ＋ Add and paste a link.' : 'No gift ideas here yet.') + '</p>') +
-      (bought.length ? '<h3 class="sec">Bought</h3>' + bought.map(card).join('') : '');
+    main.innerHTML = head + (active.length ? '<div class="grid">' + active.map(card).join('') + '</div>' : '<p class="empty">' + (j.mine ? 'Your list is empty. Tap ＋ Add and paste a link.' : 'No gift ideas here yet.') + '</p>') +
+      (bought.length ? '<h3 class="sec">Bought</h3><div class="grid">' + bought.map(card).join('') + '</div>' : '');
   } catch (e) { main.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
 }
 function groupBy(a, k) { const m = new Map(); for (const x of a) { if (!m.has(x[k])) m.set(x[k], []); m.get(x[k]).push(x); } return [...m]; }
