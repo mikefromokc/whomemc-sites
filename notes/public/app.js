@@ -799,7 +799,8 @@ async function drawSettings() {
     <div class="group"><div class="cell"><div class="themes" id="themes">${['system', 'light', 'dark'].map((t) => `<button data-t="${t}" class="${t === th ? 'on' : ''}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}</div></div></div>
     <h4>Import</h4>
     <div class="group"><button class="cell" id="impBtn"><span class="ic yellow">${ico('note')}</span><div class="cl"><b style="color:var(--blue)">Import Apple Notes / Reminders file…</b></div></button></div>
-    <p class="note">Use the export file made by the Mac script in the notes/tools folder of the whomemc-sites repo. Folders are matched by name and anything already imported is skipped.</p>
+    <div class="group"><a class="cell" href="/export-apple.js" download="export-apple.js" style="text-decoration:none;color:inherit"><span class="ic gray">${ico('note')}</span><div class="cl"><b style="color:var(--blue)">Download the Mac export script</b></div></a></div>
+    <p class="note">On a Mac: open Terminal, run <b>cd ~/Downloads</b>, then <b>osascript -l JavaScript export-apple.js &gt; ~/Desktop/apple-export.json</b> and allow Terminal to control Notes and Reminders. Then import <b>apple-export.json</b> from your Desktop above. Your folders and lists come in as private folders; running it again skips anything already imported. Locked notes and pictures are left out.</p>
     ${ME.admin ? `<h4>People</h4><div class="group" id="people"><div class="cell"><div class="cl"><small style="color:var(--mut)">Loading…</small></div></div></div>
       <p class="note">People sign in with their Google account. Shared folders are visible to everyone listed here.</p>` : ''}
     <h4>Account</h4>

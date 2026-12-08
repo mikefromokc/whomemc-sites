@@ -32,7 +32,7 @@ Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.co
   Reminders: dates/times, repeat (daily, weekdays, weekly, monthly, yearly, every N), flag, priority. Alerts are Web Push
   (iPhone: Add to Home Screen, then Settings → Notifications). Keys: var `VAPID_PUBLIC` + secret `VAPID_PRIVATE_JWK`.
   Import from Apple: run `osascript -l JavaScript notes/tools/export-apple.js > apple-export.json` on the Mac and upload the
-  file in Settings → Import (or POST it to `/api/import`); re-importing skips what's already there.
+  file in Settings → Import (or POST it to `/api/import`). The script is also served at /export-apple.js (copy of notes/tools/export-apple.js) for people without repo access; re-importing skips what's already there.
 
 Tech, deals and euchre are public (no login). Picks on the deals site are saved in the visitor's browser. If Cloudflare Access is ever put in front of
 deals.whomemc.com, the picks also sync to the signed-in person's account (KV namespace `PREFS`) automatically.
