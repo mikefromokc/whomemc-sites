@@ -1,0 +1,25 @@
+{
+  "name": "notes",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  // The app (index.html, app.js, app.css, sw.js, icons). Anything not found here goes to worker.js (the /api/* routes).
+  "assets": { "directory": "./public" },
+  // Every minute: send push notifications for reminders that are due. 09:00 UTC also empties Recently Deleted (30 days).
+  "triggers": { "crons": ["* * * * *"] },
+  // Only reachable on the custom domain, which sits behind Cloudflare Access (Google sign-in).
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "notes.whomemc.com", "custom_domain": true }],
+  "d1_databases": [{ "binding": "DB", "database_name": "notes", "database_id": "badd7f7a-f50f-4b33-822e-c3ef86db88b9" }],
+  "vars": {
+    // Cloudflare Access "notes" app (Google identity provider only). Neither value is a secret.
+    "ACCESS_TEAM": "morning-cake-5ab0",
+    "ACCESS_AUD": "beeba6e1abf03ba6557887978f92777535607c2d84694f576c0335efa17192bc",
+    // People page: the account and the "Notes" Access policy it edits (needs the CF_API_TOKEN dashboard secret).
+    "CF_ACCOUNT_ID": "8ef10d95fb33d3779cb01561cb832c7e",
+    "ACCESS_POLICY_ID": "978d9045-fdfa-4130-92e7-43f2fce2fe2c",
+    // Web Push public key. The private half is the VAPID_PRIVATE_JWK secret.
+    "VAPID_PUBLIC": "BGWXWJqeXuyDqFCapeAVyFmDqXsXtUSep75JeU9M4cOnlocMTZm1-lL00K136mV9MfbEkdgu8Kevqzv1s5obYjc"
+  }
+}

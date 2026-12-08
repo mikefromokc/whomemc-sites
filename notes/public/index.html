@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="robots" content="noindex, nofollow">
+<title>Notes</title>
+<script>(function(){var t='system';try{t=localStorage.getItem('theme')||'system'}catch(e){}if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)})();</script>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Notes">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body data-view="side">
+<div class="app" id="app">
+  <!-- Sidebar: smart lists, folders, tags -->
+  <aside class="pane side" id="side">
+    <div class="ptop">
+      <div class="bar"><span class="grow"></span><button class="ib" id="settingsBtn" aria-label="Settings"><svg><use href="#i-gear"/></svg></button></div>
+      <h1 class="big">Notes</h1>
+      <label class="search"><svg><use href="#i-search"/></svg><input id="q" type="search" placeholder="Search" autocomplete="off" enterkeyhint="search"></label>
+    </div>
+    <div class="scroll" id="sideBody"></div>
+    <div class="pbot"><button class="tb" id="newFolderBtn"><svg><use href="#i-folder-plus"/></svg>New Folder</button><span class="grow"></span><button class="ib acc" id="sideCompose" aria-label="New note"><svg><use href="#i-compose"/></svg></button></div>
+  </aside>
+
+  <!-- Middle: the chosen list -->
+  <section class="pane list" id="list">
+    <div class="ptop">
+      <div class="bar"><button class="back" id="listBack"><svg><use href="#i-chev"/></svg><span>Folders</span></button><span class="grow"></span><button class="ib" id="listMore" aria-label="List options"><svg><use href="#i-more"/></svg></button></div>
+      <h1 class="big" id="listTitle"></h1>
+      <div class="seg" id="seg" role="tablist"><button data-m="all" class="on">All</button><button data-m="rem">Reminders</button><button data-m="notes">Notes</button></div>
+    </div>
+    <div class="scroll" id="listBody"></div>
+    <div class="pbot"><button class="tb acc" id="newRemBtn"><svg class="plus"><use href="#i-plus-c"/></svg>New Reminder</button><span class="grow"></span><span class="cnt" id="listCount"></span><span class="grow"></span><button class="ib acc" id="listCompose" aria-label="New note"><svg><use href="#i-compose"/></svg></button></div>
+  </section>
+
+  <!-- Right: note editor -->
+  <section class="pane detail" id="detail">
+    <div class="ptop flat">
+      <div class="bar"><button class="back" id="detBack"><svg><use href="#i-chev"/></svg><span id="detBackLabel">Notes</span></button><span class="grow"></span>
+        <span class="saved" id="saved"></span>
+        <button class="ib" id="fmtBtn" aria-label="Format" title="Format"><svg><use href="#i-aa"/></svg></button>
+        <button class="ib" id="chkBtn" aria-label="Checklist" title="Checklist"><svg><use href="#i-checklist"/></svg></button>
+        <button class="ib" id="remindBtn" aria-label="Remind me" title="Remind me about this note"><svg><use href="#i-bell"/></svg></button>
+        <button class="ib" id="noteMore" aria-label="More" title="More"><svg><use href="#i-more"/></svg></button>
+      </div>
+    </div>
+    <div class="scroll" id="detBody">
+      <div class="empty big-empty" id="noNote"><svg><use href="#i-note"/></svg><p>No note selected</p></div>
+      <article class="editor" id="editor" hidden>
+        <div class="when" id="when"></div>
+        <textarea id="title" class="ttl" rows="1" placeholder="Title" enterkeyhint="next" spellcheck="true"></textarea>
+        <div id="blocks" class="blocks"></div>
+        <div class="tail" id="tail"></div>
+        <div class="noterems" id="noteRems"></div>
+      </article>
+    </div>
+  </section>
+</div>
+
+<!-- Reminder sheet -->
+<dialog id="remSheet" class="sheet">
+  <form method="dialog" id="remForm">
+    <div class="shbar"><button type="button" class="tl" id="remCancel">Cancel</button><b id="remHead">Details</b><button type="submit" class="tl b" id="remDone">Done</button></div>
+    <div class="shbody">
+      <div class="group">
+        <input id="rTitle" class="rtitle" placeholder="Title" autocomplete="off" enterkeyhint="done">
+        <textarea id="rNotes" placeholder="Notes" rows="2"></textarea>
+      </div>
+      <div class="chips" id="rQuick"><button type="button" data-q="today">Today</button><button type="button" data-q="tonight">Tonight</button><button type="button" data-q="tomorrow">Tomorrow</button><button type="button" data-q="weekend">This Weekend</button><button type="button" data-q="nextweek">Next Week</button></div>
+      <div class="group">
+        <div class="cell"><span class="ic red"><svg><use href="#i-cal"/></svg></span><div class="cl"><b>Date</b><small id="rDateTxt"></small></div><label class="sw"><input type="checkbox" id="rHasDate"><i></i></label></div>
+        <div class="cell sub" id="rDateRow"><input type="date" id="rDate"></div>
+        <div class="cell"><span class="ic blue"><svg><use href="#i-clock"/></svg></span><div class="cl"><b>Time</b><small id="rTimeTxt"></small></div><label class="sw"><input type="checkbox" id="rHasTime"><i></i></label></div>
+        <div class="cell sub" id="rTimeRow"><input type="time" id="rTime" step="300"></div>
+        <div class="cell" id="rRepRow"><span class="ic gray"><svg><use href="#i-repeat"/></svg></span><div class="cl"><b>Repeat</b></div>
+          <select id="rRepeat"><option value="">Never</option><option value="daily">Daily</option><option value="weekdays">Weekdays</option><option value="weekly">Weekly</option><option value="biweekly">Biweekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option><option value="custom">Custom…</option></select></div>
+        <div class="cell sub" id="rCustomRow"><span>Every</span><input type="number" id="rEvery" min="1" max="365" value="1" inputmode="numeric"><select id="rUnit"><option value="daily">days</option><option value="weekly">weeks</option><option value="monthly">months</option><option value="yearly">years</option></select></div>
+        <div class="cell sub" id="rEndRow"><span>End Repeat</span><input type="date" id="rEnd"></div>
+      </div>
+      <div class="group">
+        <div class="cell"><span class="ic orange"><svg><use href="#i-flag"/></svg></span><div class="cl"><b>Flag</b></div><label class="sw"><input type="checkbox" id="rFlag"><i></i></label></div>
+        <div class="cell"><span class="ic red"><svg><use href="#i-bang"/></svg></span><div class="cl"><b>Priority</b></div><select id="rPri"><option value="0">None</option><option value="1">Low</option><option value="2">Medium</option><option value="3">High</option></select></div>
+        <div class="cell"><span class="ic blue"><svg><use href="#i-folder"/></svg></span><div class="cl"><b>Folder</b></div><select id="rFolder"></select></div>
+      </div>
+      <div class="group" id="rNoteGroup"><button type="button" class="cell link" id="rOpenNote"><span class="ic yellow"><svg><use href="#i-note"/></svg></span><div class="cl"><b>Open Note</b><small id="rNoteTitle"></small></div><svg class="chev"><use href="#i-chev-r"/></svg></button></div>
+      <p class="foot" id="rMeta"></p>
+      <div class="group" id="rDelGroup"><button type="button" class="cell danger" id="rDelete">Delete Reminder</button></div>
+    </div>
+  </form>
+</dialog>
+
+<!-- Settings sheet -->
+<dialog id="setSheet" class="sheet">
+  <div class="shbar"><span></span><b>Settings</b><button type="button" class="tl b" id="setDone">Done</button></div>
+  <div class="shbody" id="setBody"></div>
+</dialog>
+
+<!-- Small menus / prompts -->
+<dialog id="menu" class="menu"><div id="menuBody"></div></dialog>
+<dialog id="ask" class="sheet small">
+  <form method="dialog" id="askForm">
+    <div class="shbody"><h3 id="askTitle"></h3><div id="askBody"></div>
+    <div class="row2"><button type="button" class="pill" id="askCancel">Cancel</button><button type="submit" class="pill pri" id="askOk">OK</button></div></div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status"></div>
+<input type="file" id="importFile" accept=".json,application/json" hidden>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chev-r" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.8v2.4M12 18.8v2.4M21.2 12h-2.4M5.2 12H2.8M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7M18.5 18.5l-1.7-1.7M7.2 7.2L5.5 5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="12" r="6.6" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-compose" viewBox="0 0 24 24"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M18.4 3.6a1.9 1.9 0 0 1 2.7 2.7L12.5 15l-3.6.9.9-3.6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plus-c" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M12 7v10M7 12h10" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="7.8" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="16.2" cy="12" r="1.4" fill="currentColor"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></symbol>
+    <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 10.5v5M9.5 13h5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="16.5" cy="9" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M17 14.2c2.2.3 3.6 1.8 4 4.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.6 2H4.4z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-checklist" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="6" cy="17" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M4.8 17l.9.9 1.7-1.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M11 7h10M11 17h10" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-aa" viewBox="0 0 24 24"><text x="1" y="18" font-size="15" font-weight="600" font-family="-apple-system,system-ui,sans-serif" fill="currentColor">Aa</text></symbol>
+    <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4m0 0c4-2 7 2 13 0v9c-6 2-9-2-13 0" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 3.5 3.5H6.5L10 9z" fill="currentColor"/><path d="M12 12.5V21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3.5 10h17M8 3v4M16 3v4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-cal-fill" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="3" fill="#fff"/><path d="M4 8a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v1.5H4z" fill="#fff" opacity=".7"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7v5l3.3 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M4 11V9a3 3 0 0 1 3-3h12m-3-3 3 3-3 3M20 13v2a3 3 0 0 1-3 3H5m3 3-3-3 3-3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-bang" viewBox="0 0 24 24"><path d="M12 4v11" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="20" r="1.6" fill="currentColor"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><rect x="4.5" y="3.5" width="15" height="17" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 8.5h8M8 12h8M8 15.5h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-tray" viewBox="0 0 24 24"><path d="M3.5 13.5 6 5.5h12l2.5 8v5a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 13.5h5l1 2h5l1-2h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 6.5h16M9.5 6.5V4.5h5v2M6.5 6.5l1 13h9l1-13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-tray-full" viewBox="0 0 24 24"><path d="M5 5h14v14H5z" fill="none"/><path d="M7 8h10M7 12h10M7 16h6" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></symbol>
+    <symbol id="i-hash" viewBox="0 0 24 24"><path d="M9 4 7 20M17 4l-2 16M4.5 9h16M3.5 15h16" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2" fill="#fff"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6" stroke="#fff" stroke-width="2" stroke-linecap="round"/></symbol>
+  </defs>
+</svg>
+<script src="/app.js"></script>
+</body>
+</html>

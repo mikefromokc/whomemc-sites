@@ -1,6 +1,6 @@
 # whomemc-sites
 
-Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.com and wishlist.whomemc.com. Each folder is one single-file Worker.
+Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.com, wishlist.whomemc.com and notes.whomemc.com. Each folder is one single-file Worker.
 
 - `tech/` – Apple Tech News (RSS reader, 7-day history in KV, hourly cron)
 - `deals/` – Deals (Slickdeals, DealNews and more), with likes, hides, a watchlist and a "For you" tab
@@ -22,9 +22,20 @@ Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.co
   `CF_API_TOKEN` secret (Account: Access: Policies Edit + Email Routing Addresses Edit) it also updates the Wishlist Access
   policy (`ACCESS_POLICY_ID`) and adds Email Routing destination addresses; without it, add sign-ins in the dashboard.
   Add from iPhone: open `https://wishlist.whomemc.com/add?url=<link>` (e.g. from a share-sheet Shortcut). Add `&kind=gift` for a gift idea.
+- `notes/` – Notes + Reminders in one app (D1 database `notes`, binding `DB`; schema in `notes/schema.sql`). The app is static
+  (`notes/public`: index.html, app.js, app.css, sw.js); `worker.js` is the `/api/*` JSON API plus an every-minute cron.
+  Private: Cloudflare Access app "notes" with **Google sign-in only**; the Worker verifies the Access JWT (`ACCESS_TEAM`, `ACCESS_AUD`)
+  and only admits emails in the `users` table. Add a person on the People section of Settings (admins), or
+  `INSERT INTO users (email, name) VALUES ('x@gmail.com', 'Name')` and add the email to the "Notes" Access policy (`ACCESS_POLICY_ID`).
+  Folders hold notes and reminders; a folder with `shared = 1` is visible to and editable by everyone. Notes are blocks
+  (text, heading, bullet, checklist) with #tags; a checklist line can become a reminder and checking either checks both.
+  Reminders: dates/times, repeat (daily, weekdays, weekly, monthly, yearly, every N), flag, priority. Alerts are Web Push
+  (iPhone: Add to Home Screen, then Settings → Notifications). Keys: var `VAPID_PUBLIC` + secret `VAPID_PRIVATE_JWK`.
+  Import from Apple: run `osascript -l JavaScript notes/tools/export-apple.js > apple-export.json` on the Mac and upload the
+  file in Settings → Import (or POST it to `/api/import`); re-importing skips what's already there.
 
 Tech, deals and euchre are public (no login). Picks on the deals site are saved in the visitor's browser. If Cloudflare Access is ever put in front of
 deals.whomemc.com, the picks also sync to the signed-in person's account (KV namespace `PREFS`) automatically.
 
-Deploys run automatically from Cloudflare Workers Builds on every push to `main`. Each Worker's build root directory is `tech`, `deals`, `euchre` or `wishlist`,
+Deploys run automatically from Cloudflare Workers Builds on every push to `main`. Each Worker's build root directory is `tech`, `deals`, `euchre`, `wishlist` or `notes`,
 and the deploy command is `npx wrangler deploy --keep-vars`.
