@@ -22,7 +22,7 @@ Cloudflare Workers behind tech.whomemc.com, deals.whomemc.com, euchre.whomemc.co
   `CF_API_TOKEN` secret (Account: Access: Policies Edit + Email Routing Addresses Edit) it also updates the Wishlist Access
   policy (`ACCESS_POLICY_ID`) and adds Email Routing destination addresses; without it, add sign-ins in the dashboard.
   Add from iPhone: open `https://wishlist.whomemc.com/add?url=<link>` (e.g. from a share-sheet Shortcut). Add `&kind=gift` for a gift idea.
-- `notes/` – Notes + Reminders in one app (D1 database `notes`, binding `DB`; schema in `notes/schema.sql`). The app is static
+- `notes/` – **Retired Dec 12, 2026**: notes.whomemc.com was shut down (Worker, domain, DNS, Access apps, D1 database and Workers Builds trigger all deleted). Code kept here for reference only; pushes no longer deploy it. Was: Notes + Reminders in one app (D1 database `notes`, binding `DB`; schema in `notes/schema.sql`). The app is static
   (`notes/public`: index.html, app.js, app.css, sw.js); `worker.js` is the `/api/*` JSON API plus an every-minute cron.
   Private: Cloudflare Access app "notes" with **Google sign-in only**; the Worker verifies the Access JWT (`ACCESS_TEAM`, `ACCESS_AUD`)
   and only admits emails in the `users` table. Add a person on the People section of Settings (admins), or
